@@ -3,14 +3,18 @@ name = "multi-tenant-rag"
 version = "0.1.0"
 requires-python = ">=3.10"
 dependencies = [
+    "aiosmtplib>=5.1.3",
     "alembic>=1.20.1",
     "asyncpg>=0.32.0",
+    "email-validator>=2.3.0",
     "fastapi>=0.162.0",
     "pgvector>=0.5.1",
     "pwdlib[argon2]>=0.3.1",
     "pydantic-settings>=2.15.0",
     "pyjwt>=2.15.1",
     "python-multipart>=0.0.32",
+    "redis>=5.0.0",
+    "slowapi>=0.1.9",
     "sqlalchemy>=2.0.57",
     "uvicorn[standard]>=0.54.0",
 ]
@@ -22,3 +26,18 @@ dev = [
     "pytest-asyncio>=1.4.1.post1",
     "ruff>=0.17.3",
 ]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["B008"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]
+pythonpath = ["backend"]
