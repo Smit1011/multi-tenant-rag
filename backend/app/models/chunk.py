@@ -82,13 +82,8 @@ class Chunk(Base):
     __table_args__ = (
         Index("ix_chunks_tenant_document", "tenant_id", "document_id"),
         Index("ix_chunks_tenant_chunk_index", "tenant_id", "document_id", "chunk_index"),
-        Index(
-            "ix_chunks_embedding_ivfflat",
-            "embedding",
-            postgresql_using="ivfflat",
-            postgresql_with={"lists": 100},
-            postgresql_ops={"embedding": "vector_cosine_ops"},
-        ),
+        # Vector index (ivfflat) skipped: pgvector limit is 2000 dims, we use 2560.
+        # Create manually via migration if using HNSW or after dimension reduction.
         Index(
             "ix_chunks_allowed_roles_gin",
             "allowed_roles",

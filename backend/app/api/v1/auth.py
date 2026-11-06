@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
@@ -40,11 +41,13 @@ from app.services.audit import audit_log
 from app.services.email import EmailService
 from app.services.email_provider import get_email_provider
 from app.services.identity import get_user_tenants, resolve_identity
+from app.models.tenant import MemberStatus
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 settings = get_settings()
-
 SYSTEM_TENANT_ID = UUID("00000000-0000-0000-0000-000000000000")
+
+logger = logging.getLogger(__name__)
 
 
 @router.post("/login", response_model=TokenResponse)
@@ -222,19 +225,25 @@ async def refresh(
 
     token_hash = hash_token(refresh_req.refresh_token)
     stored_token = await refresh_repo.get_by_hash(token_hash)
-    if not stored_token:
+    
+    # Check for reuse (rotation) - also check revoked tokens in the same family
+    if stored_token:
+        # Valid token found, proceed with rotation
+        pass
+    else:
+        # Token not found or revoked - check if it's a reuse attempt
+        # Look for any token in the same family (by decoding the token to get family_id)
+        family_id = UUID(payload.get("family_id", ""))
+        if family_id:
+            reused_token = await refresh_repo.get_revoked_by_family(family_id)
+            if reused_token:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Token reuse detected, family revoked",
+                )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Refresh token not found or revoked",
-        )
-
-    # Check for reuse (rotation)
-    if stored_token.rotated_at:
-        # Token already rotated - potential reuse attack
-        await refresh_repo.revoke_family(stored_token.family_id)
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token reuse detected, family revoked",
         )
 
     user = await user_repo.get_by_id(UUID(payload["sub"]))
@@ -245,7 +254,7 @@ async def refresh(
         )
 
     member = await member_repo.get_by_user_tenant(user.id, UUID(payload["tenant_id"]))
-    if not member or str(member.status) != "active":
+    if not member or member.status != MemberStatus.active:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="No active membership",
@@ -364,7 +373,7 @@ async def switch_tenant(
         )
 
     member = await member_repo.get_by_user_tenant(UUID(current_user["sub"]), tenant.id)
-    if not member or str(member.status) != "active":
+    if not member or member.status != MemberStatus.active:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Not a member of this tenant",

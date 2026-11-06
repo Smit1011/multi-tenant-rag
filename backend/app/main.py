@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.v1 import auth, invites, platform
+from app.api.v1 import auth, invites, platform, documents
 from app.core.config import get_settings
 from app.core.logging import configure_logging, get_logger
 from app.core.rate_limit import setup_rate_limiting
@@ -52,6 +52,7 @@ def create_app() -> FastAPI:
     app.include_router(auth.router)
     app.include_router(invites.router)
     app.include_router(platform.router)
+    app.include_router(documents.router)
 
     @app.get("/", tags=["system"])
     async def root() -> dict[str, str]:

@@ -48,7 +48,6 @@ class AuditLog(Base):
     __table_args__ = (
         Index("ix_audit_log_tenant_user_created", "tenant_id", "user_id", "created_at"),
         Index("ix_audit_log_tenant_event_created", "tenant_id", "event_type", "created_at"),
-        Index("ix_audit_log_request_id", "request_id"),
         CheckConstraint("length(entry_hash) = 64", name="ck_audit_log_entry_hash_length"),
         CheckConstraint(
             "prev_hash IS NULL OR length(prev_hash) = 64",

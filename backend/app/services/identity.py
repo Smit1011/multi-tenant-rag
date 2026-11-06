@@ -68,6 +68,10 @@ async def resolve_identity(
     # Get permission version from tenant (or use acl_version as proxy)
     permission_version = 1  # Could be a separate counter in future
 
+    # Handle both enum and string cases for role and status
+    role_value = member.role.value if hasattr(member.role, 'value') else member.role
+    status_value = member.status.value if hasattr(member.status, 'value') else member.status
+    
     return IdentityContext(
         user_id=user_id,
         tenant_id=tenant_id,
@@ -75,10 +79,10 @@ async def resolve_identity(
         tenant_name=tenant.name,
         email=user.email,
         full_name=user.full_name,
-        roles=[str(member.role)],
+        roles=[role_value],
         groups=groups,
         clearance=member.clearance,
-        membership_status=str(member.status),
+        membership_status=status_value,
         acl_version=1,  # Could be aggregated from documents
         permission_version=permission_version,
         is_active=user.is_active,

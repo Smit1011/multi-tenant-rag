@@ -15,7 +15,7 @@ from app.models.invite import Invite, InviteStatus, InviteType
 from app.models.tenant import Tenant, TenantMember
 from app.models.document import Document
 from app.models.user import User
-from app.repositories.user import TenantRepository, UserRepository
+from app.repositories.user import InviteRepository, TenantRepository, UserRepository
 from app.services.email import EmailService
 from app.services.email_provider import get_email_provider
 
@@ -66,6 +66,7 @@ async def invite_tenant_admin(
 ) -> TenantAdminInviteResponse:
     """Invite a tenant admin to create a new tenant."""
     tenant_repo = TenantRepository(db)
+    invite_repo = InviteRepository(db)
 
     # Check if tenant slug already exists
     existing = await tenant_repo.get_by_slug(request.tenant_slug)
@@ -73,6 +74,14 @@ async def invite_tenant_admin(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Tenant slug already taken",
+        )
+
+    # Check if there's already a pending tenant_admin invite with the same slug
+    existing_invite = await invite_repo.get_by_tenant_slug(request.tenant_slug)
+    if existing_invite:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Tenant slug already has a pending invitation",
         )
 
     # Generate invite token

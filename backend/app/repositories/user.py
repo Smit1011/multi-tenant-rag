@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.user import User, RefreshToken, PasswordResetToken
 from app.models.tenant import Tenant, TenantMember
-from app.models.invite import Invite, InviteStatus
+from app.models.invite import Invite, InviteStatus, InviteType
 
 
 class UserRepository:
@@ -101,6 +101,15 @@ class RefreshTokenRepository:
             token.revoked_at = func.now()
         await self.db.flush()
         return len(tokens)
+
+    async def get_revoked_by_family(self, family_id: UUID) -> Optional[RefreshToken]:
+        stmt = (
+            select(RefreshToken)
+            .where(RefreshToken.family_id == family_id)
+            .order_by(RefreshToken.created_at.desc())
+        )
+        result = await self.db.execute(stmt)
+        return result.scalars().first()
 
     async def revoke_token(self, token: RefreshToken) -> None:
         token.revoked_at = func.now()
@@ -213,6 +222,15 @@ class InviteRepository:
 
     async def get_by_token_hash(self, token_hash: str) -> Optional[Invite]:
         stmt = select(Invite).where(Invite.token_hash == token_hash)
+        result = await self.db.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def get_by_tenant_slug(self, tenant_slug: str) -> Optional[Invite]:
+        stmt = select(Invite).where(
+            Invite.tenant_slug == tenant_slug,
+            Invite.invite_type == InviteType.tenant_admin,
+            Invite.status == InviteStatus.pending.value,
+        )
         result = await self.db.execute(stmt)
         return result.scalar_one_or_none()
 
