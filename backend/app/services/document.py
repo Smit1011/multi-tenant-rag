@@ -16,6 +16,8 @@ from app.models.folder import Folder
 from app.models.job import IngestionJob
 from app.repositories.document import DocumentRepository, IngestionJobRepository
 from app.services.storage import storage_service
+from app.services.policy import evaluate_document_access
+from app.services.identity import IdentityContext
 
 settings = get_settings()
 
@@ -112,8 +114,43 @@ class DocumentService:
             temp_path.rename(dest_path)
         return dest_path
 
-    async def get_document(self, document_id: UUID, tenant_id: UUID, include_deleted: bool = False) -> Optional[Document]:
-        return await self.doc_repo.get_by_id_tenant(document_id, tenant_id, include_deleted=include_deleted)
+    async def _get_identity_context(self, user_id: UUID, tenant_id: UUID) -> Optional[IdentityContext]:
+        from app.services.identity import resolve_identity
+        return await resolve_identity(self.db, user_id, tenant_id)
+
+    async def _authorize_document_access(
+        self,
+        user_id: UUID,
+        document: Document,
+        folder: Optional[Folder] = None,
+    ) -> bool:
+        identity = await self._get_identity_context(user_id, document.tenant_id)
+        if not identity:
+            return False
+
+        result = await evaluate_document_access(self.db, identity, document, folder)
+        return result.allowed
+
+    async def get_document(
+        self,
+        document_id: UUID,
+        tenant_id: UUID,
+        include_deleted: bool = False,
+        user_id: Optional[UUID] = None,
+    ) -> Optional[Document]:
+        document = await self.doc_repo.get_by_id_tenant(document_id, tenant_id, include_deleted=include_deleted)
+        if not document:
+            return None
+
+        if user_id:
+            folder = None
+            if document.folder_id:
+                folder = await self.db.get(Folder, document.folder_id)
+            authorized = await self._authorize_document_access(user_id, document, folder)
+            if not authorized:
+                return None
+
+        return document
 
     async def list_documents(
         self,
@@ -122,8 +159,22 @@ class DocumentService:
         limit: int = 50,
         folder_id: Optional[UUID] = None,
         status: Optional[str] = None,
+        user_id: Optional[UUID] = None,
     ) -> tuple[list[Document], int]:
-        return await self.doc_repo.list_by_tenant(tenant_id, skip, limit, folder_id, status)
+        documents, total = await self.doc_repo.list_by_tenant(tenant_id, skip, limit, folder_id, status)
+
+        if user_id:
+            authorized_docs = []
+            for doc in documents:
+                folder = None
+                if doc.folder_id:
+                    folder = await self.db.get(Folder, doc.folder_id)
+                authorized = await self._authorize_document_access(user_id, doc, folder)
+                if authorized:
+                    authorized_docs.append(doc)
+            return authorized_docs, len(authorized_docs)
+
+        return documents, total
 
     async def update_document(
         self,
@@ -132,6 +183,7 @@ class DocumentService:
         title: Optional[str] = None,
         folder_id: Optional[UUID] = None,
         sensitivity: Optional[int] = None,
+        user_id: Optional[UUID] = None,
     ) -> Optional[Document]:
         document = await self.doc_repo.get_by_id_tenant(document_id, tenant_id)
         if not document:
@@ -140,20 +192,57 @@ class DocumentService:
         if folder_id:
             await self.validate_folder(folder_id, tenant_id)
 
+        if user_id:
+            folder = None
+            if folder_id:
+                folder = await self.db.get(Folder, folder_id)
+            elif document.folder_id:
+                folder = await self.db.get(Folder, document.folder_id)
+            authorized = await self._authorize_document_access(user_id, document, folder)
+            if not authorized:
+                return None
+
         return await self.doc_repo.update(document, title, folder_id, sensitivity)
 
-    async def delete_document(self, document_id: UUID, tenant_id: UUID) -> bool:
+    async def delete_document(
+        self,
+        document_id: UUID,
+        tenant_id: UUID,
+        user_id: Optional[UUID] = None,
+    ) -> bool:
         document = await self.doc_repo.get_by_id_tenant(document_id, tenant_id, include_deleted=True)
         if not document:
             return False
+
+        if user_id:
+            folder = None
+            if document.folder_id:
+                folder = await self.db.get(Folder, document.folder_id)
+            authorized = await self._authorize_document_access(user_id, document, folder)
+            if not authorized:
+                return False
+
         await self.doc_repo.delete(document)
         storage_service.delete_file(tenant_id, document_id)
         return True
 
-    async def get_status(self, document_id: UUID, tenant_id: UUID) -> Optional[dict]:
+    async def get_status(
+        self,
+        document_id: UUID,
+        tenant_id: UUID,
+        user_id: Optional[UUID] = None,
+    ) -> Optional[dict]:
         document = await self.doc_repo.get_by_id_tenant(document_id, tenant_id, include_deleted=True)
         if not document:
             return None
+
+        if user_id:
+            folder = None
+            if document.folder_id:
+                folder = await self.db.get(Folder, document.folder_id)
+            authorized = await self._authorize_document_access(user_id, document, folder)
+            if not authorized:
+                return None
 
         job = await self.doc_repo.get_latest_job(document_id)
         chunks_count = await self.doc_repo.get_chunks_count(document_id)
@@ -170,10 +259,23 @@ class DocumentService:
             "updated_at": document.updated_at,
         }
 
-    async def download_file(self, document_id: UUID, tenant_id: UUID) -> Optional[tuple[Path, str]]:
+    async def download_file(
+        self,
+        document_id: UUID,
+        tenant_id: UUID,
+        user_id: Optional[UUID] = None,
+    ) -> Optional[tuple[Path, str]]:
         document = await self.doc_repo.get_by_id_tenant(document_id, tenant_id)
         if not document:
             return None
+
+        if user_id:
+            folder = None
+            if document.folder_id:
+                folder = await self.db.get(Folder, document.folder_id)
+            authorized = await self._authorize_document_access(user_id, document, folder)
+            if not authorized:
+                return None
 
         path = Path(document.storage_path)
         if not path.exists():
@@ -181,10 +283,23 @@ class DocumentService:
 
         return path, document.filename
 
-    async def reprocess_document(self, document_id: UUID, tenant_id: UUID) -> Optional[IngestionJob]:
+    async def reprocess_document(
+        self,
+        document_id: UUID,
+        tenant_id: UUID,
+        user_id: Optional[UUID] = None,
+    ) -> Optional[IngestionJob]:
         document = await self.doc_repo.get_by_id_tenant(document_id, tenant_id)
         if not document:
             return None
+
+        if user_id:
+            folder = None
+            if document.folder_id:
+                folder = await self.db.get(Folder, document.folder_id)
+            authorized = await self._authorize_document_access(user_id, document, folder)
+            if not authorized:
+                return None
 
         document.status = DocumentStatus.pending.value
         await self.db.flush()

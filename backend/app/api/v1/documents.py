@@ -111,6 +111,7 @@ async def list_documents(
         )
 
     tenant_id = UUID(current_user["tenant_id"])
+    user_id = UUID(current_user["sub"])
     service = DocumentService(db)
     documents, total = await service.list_documents(
         tenant_id=tenant_id,
@@ -118,6 +119,7 @@ async def list_documents(
         limit=limit,
         folder_id=folder_id,
         status=status_filter,
+        user_id=user_id,
     )
 
     return DocumentListResponse(
@@ -157,8 +159,9 @@ async def get_document(
         )
 
     tenant_id = UUID(current_user["tenant_id"])
+    user_id = UUID(current_user["sub"])
     service = DocumentService(db)
-    document = await service.get_document(document_id, tenant_id)
+    document = await service.get_document(document_id, tenant_id, user_id=user_id)
     if not document:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -196,8 +199,9 @@ async def get_document_status(
         )
 
     tenant_id = UUID(current_user["tenant_id"])
+    user_id = UUID(current_user["sub"])
     service = DocumentService(db)
-    status_data = await service.get_status(document_id, tenant_id)
+    status_data = await service.get_status(document_id, tenant_id, user_id=user_id)
     if not status_data:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -220,8 +224,9 @@ async def download_document(
         )
 
     tenant_id = UUID(current_user["tenant_id"])
+    user_id = UUID(current_user["sub"])
     service = DocumentService(db)
-    result = await service.download_file(document_id, tenant_id)
+    result = await service.download_file(document_id, tenant_id, user_id=user_id)
     if not result:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -250,6 +255,7 @@ async def update_document(
         )
 
     tenant_id = UUID(current_user["tenant_id"])
+    user_id = UUID(current_user["sub"])
     service = DocumentService(db)
     document = await service.update_document(
         document_id=document_id,
@@ -257,6 +263,7 @@ async def update_document(
         title=request.title,
         folder_id=request.folder_id,
         sensitivity=request.sensitivity,
+        user_id=user_id,
     )
     if not document:
         raise HTTPException(
@@ -298,8 +305,9 @@ async def delete_document(
         )
 
     tenant_id = UUID(current_user["tenant_id"])
+    user_id = UUID(current_user["sub"])
     service = DocumentService(db)
-    deleted = await service.delete_document(document_id, tenant_id)
+    deleted = await service.delete_document(document_id, tenant_id, user_id=user_id)
     if not deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -321,8 +329,9 @@ async def reprocess_document(
         )
 
     tenant_id = UUID(current_user["tenant_id"])
+    user_id = UUID(current_user["sub"])
     service = DocumentService(db)
-    job = await service.reprocess_document(document_id, tenant_id)
+    job = await service.reprocess_document(document_id, tenant_id, user_id=user_id)
     if not job:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

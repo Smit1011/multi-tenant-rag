@@ -4,11 +4,12 @@ from typing import AsyncGenerator
 from uuid import UUID
 
 from fastapi import Depends, Header, HTTPException, status
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.security import decode_token, verify_token_type, is_token_expired
-from app.db.session import get_db as get_db_session
+from app.db.session import get_db as get_db_session, set_tenant_context
 from app.services.identity import resolve_identity
 
 settings = get_settings()
@@ -65,6 +66,12 @@ async def get_current_user(
             detail="Identity not found or inactive",
         )
 
+    # Set transaction-local tenant context for RLS
+    # Ensure we're in a transaction first
+    if not db.in_transaction():
+        await db.begin()
+    await set_tenant_context(db, identity.tenant_id)
+
     return {
         "sub": str(identity.user_id),
         "tenant_id": str(identity.tenant_id),
@@ -114,6 +121,11 @@ async def get_current_user_optional(
     if not identity:
         return None
 
+    # Set transaction-local tenant context for RLS
+    if not db.in_transaction():
+        await db.begin()
+    await set_tenant_context(db, identity.tenant_id)
+
     return {
         "sub": str(identity.user_id),
         "tenant_id": str(identity.tenant_id),
@@ -157,6 +169,13 @@ async def get_current_superadmin(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Superadmin access required",
         )
+
+    # Set platform context for RLS (bypasses tenant isolation for platform operations)
+    if not db.in_transaction():
+        await db.begin()
+    await db.execute(
+        text("SELECT set_config('app.platform_context', 'true', true)")
+    )
 
     return {
         "sub": str(user.id),

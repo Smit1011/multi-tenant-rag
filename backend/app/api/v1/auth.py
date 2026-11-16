@@ -453,7 +453,7 @@ async def get_me(
     )
 
 
-@router.post("/password/reset", status_code=status.HTTP_202_ACCEPTED)
+@router.post("/password/forgot", status_code=status.HTTP_202_ACCEPTED)
 @auth_rate_limit
 async def request_password_reset(
     request: PasswordResetRequest,
@@ -479,7 +479,17 @@ async def request_password_reset(
     return {"detail": "If the email exists, a reset link has been sent"}
 
 
-@router.post("/password/reset/confirm", status_code=status.HTTP_200_OK)
+@router.post("/password/reset", status_code=status.HTTP_202_ACCEPTED)
+@auth_rate_limit
+async def request_password_reset_alias(
+    request: PasswordResetRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Alias for /password/forgot for compatibility."""
+    return await request_password_reset(request, db)
+
+
+@router.post("/password/reset", status_code=status.HTTP_200_OK)
 async def confirm_password_reset(
     request: PasswordResetConfirmRequest,
     db: AsyncSession = Depends(get_db),
@@ -515,6 +525,15 @@ async def confirm_password_reset(
     return {"detail": "Password reset successful"}
 
 
+@router.post("/password/reset/confirm", status_code=status.HTTP_200_OK)
+async def confirm_password_reset_alias(
+    request: PasswordResetConfirmRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Alias for /password/reset for compatibility."""
+    return await confirm_password_reset(request, db)
+
+
 @router.post("/password/change", status_code=status.HTTP_200_OK)
 async def change_password(
     request: ChangePasswordRequest,
@@ -539,3 +558,36 @@ async def change_password(
     await db.flush()
 
     return {"detail": "Password changed successfully"}
+
+
+@router.get("/sessions", response_model=list[dict])
+async def list_sessions(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict]:
+    """List active sessions for the current user."""
+    from app.repositories.user import RefreshTokenRepository
+    from app.models.user import RefreshToken
+    from sqlalchemy import select
+
+    refresh_repo = RefreshTokenRepository(db)
+    user_id = UUID(current_user["sub"])
+    tenant_id = UUID(current_user["tenant_id"])
+
+    stmt = select(RefreshToken).where(
+        RefreshToken.user_id == user_id,
+        RefreshToken.tenant_id == tenant_id,
+        RefreshToken.revoked_at.is_(None),
+    )
+    result = await db.execute(stmt)
+    tokens = result.scalars().all()
+
+    return [
+        {
+            "id": str(t.id),
+            "created_at": t.created_at.isoformat(),
+            "expires_at": t.expires_at.isoformat(),
+            "revoked_at": t.revoked_at.isoformat() if t.revoked_at else None,
+        }
+        for t in tokens
+    ]
