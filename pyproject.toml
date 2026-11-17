@@ -5,6 +5,7 @@ requires-python = ">=3.10"
 dependencies = [
     "alembic>=1.20.1",
     "asyncpg>=0.32.0",
+    "faiss-cpu>=1.16.0",
     "faker>=40.44.0",
     "fastapi>=0.162.0",
     "pgvector>=0.5.1",
@@ -14,6 +15,7 @@ dependencies = [
     "pymupdf>=1.28.2",
     "python-docx>=1.2.0",
     "python-multipart>=0.0.32",
+    "sentence-transformers>=6.3.0",
     "sqlalchemy>=2.0.57",
     "tiktoken>=0.14.0",
     "uvicorn[standard]>=0.54.0",
