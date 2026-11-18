@@ -8,7 +8,7 @@ load_dotenv()
 
 class Embedder:
     def __init__(self):
-        self.api_url = os.getenv("QWEEN_API_KEY")
+        self.api_url = os.getenv("EMBED_API_URL")
         self.api_key = os.getenv("EMBED_API_KEY")
         self._dimension = int(os.getenv("EMBEDDING_DIMENSION", 2560))
 
