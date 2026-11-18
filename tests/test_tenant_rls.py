@@ -19,12 +19,16 @@ from app.models.tenant import Tenant, TenantMember, MemberRole, MemberStatus
 from app.models.user import User, RefreshToken
 from app.core.security import hash_password
 
-
 # Get test database URL from environment
 TEST_DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql+asyncpg://rag_test:test_pass@192.168.2.231:5432/multi_tenant_rag")
 
-# Create test engine and session factory
-test_engine = create_async_engine(TEST_DATABASE_URL, pool_pre_ping=True)
+# Create test engine for rag_test user
+test_engine = create_async_engine(
+    TEST_DATABASE_URL, 
+    pool_pre_ping=True,
+    pool_size=5,
+    max_overflow=10,
+)
 TestSessionFactory = sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
 
 
@@ -33,12 +37,12 @@ async def db():
     """Create a test database session with transaction rollback."""
     async with test_engine.connect() as conn:
         transaction = await conn.begin()
-        session = AsyncSession(bind=conn, expire_on_commit=False, join_transaction_mode="create_savepoint")
-        try:
-            yield session
-        finally:
-            await session.close()
-            await transaction.rollback()
+        async with TestSessionFactory(bind=conn) as session:
+            try:
+                yield session
+            finally:
+                await session.close()
+                await transaction.rollback()
 
 
 async def _create_tenant(db, name: str):

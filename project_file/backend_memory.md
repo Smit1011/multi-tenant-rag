@@ -195,80 +195,104 @@ project_file/    backend_memory.md (this file)
 - **Known issue**: Session cleanup race (`InterfaceError: another operation in progress`) during asyncpg commit/rollback under slowapi + audit logging background tasks. Non-functional — responses return 200/201 correctly. Mitigation: investigate session lifecycle or disable slowapi for health checks.
 
 ## 16. Status
+
 - B0 COMPLETE: settings, async DB layer, logging + request-ID middleware, app factory, CORS, DB-backed `/health`, ruff/pytest config, `.env.example`, docs, 7 passing tests.
-- B1 COMPLETE: all 13 SQLAlchemy models, Alembic migration (initial + 2 follow-ups), pgvector `Vector(2560)`, health endpoint verified.
-- B2 COMPLETE: Argon2id (via passlib), JWT (access + rotating refresh with family ID), superadmin bootstrap CLI, login/switch-tenant, refresh rotation with reuse detection, tenant_admin invite flow (superadmin → invite → accept creates tenant), live identity resolver, members/groups CRUD, async audit logging (hash-chained), rate limiting (slowapi), email provider abstraction (SMTP + mock).
-- LAN access configured: PostgreSQL `listen_addresses='*'`, `pg_hba.conf` allows colleague IP (192.168.2.3), firewall opened.
-- DB provisioned: role `rag_app`, DB `multi_tenant_rag`, `CREATE EXTENSION vector`, system tenant for superadmin.
-- Verified: `/health` -> 200, full superadmin → tenant_admin invite → accept → login flow works.
-- **B3 COMPLETE**: upload+storage, document APIs, durable jobs (FOR UPDATE SKIP LOCKED), worker skeleton, retries.
-- **B4 COMPLETE**: ACL/policy source of truth, truth-table tests, RLS + transaction-local tenant + pool leakage tests.
-- **All 171 tests passing** consistently across 3 consecutive runs.
+- B1 COMPLETE: SQLAlchemy models, Alembic migrations, pgvector `Vector(2560)`, health endpoint verified.
+- B2 COMPLETE: Argon2id, JWT access + rotating refresh tokens, superadmin bootstrap, login/switch-tenant, invite flow, live identity resolver, members/groups CRUD, async audit logging, rate limiting, email provider abstraction.
+- B3 COMPLETE: upload + storage, document APIs, durable jobs (`FOR UPDATE SKIP LOCKED`), worker skeleton, retries.
+- B4 IMPLEMENTATION IN PROGRESS — DO NOT MARK COMPLETE YET. Policy code, RLS migrations/policies, and security tests have been added, but final real-PostgreSQL verification is outstanding. Cross-tenant isolation, platform-role isolation, missing-context denial, and pool reuse/leakage must pass using a non-owner, non-superuser test role.
+- Current development database incident (2026-11-17): `multi_tenant_rag` on `192.168.2.231:5432`, inspected while connected as `postgres`, contains only `public.alembic_version`. The stored Alembic revision was reported as `2003f85dee3f`, despite the application tables being absent. Earlier inspection had shown 16 tables, including 12 with RLS and FORCE RLS enabled; the schema subsequently appeared to shrink to one table. Treat the current database as damaged/inconsistent until safely recovered.
+- Do not assume `alembic upgrade head` will recreate missing tables when `alembic_version` already says the database is at head. Inspect the migration chain and prove recovery on a separate disposable database first. Do not stamp, downgrade, drop, reset, or recreate the development database without an explicit recovery plan and backup.
+- Historical test result: 171 tests were reported passing in earlier runs. This is historical only, not current verification. Later B4 test runs reported failures/errors, and the test setup was found to contain destructive schema setup. Do not claim the current full suite is green.
 
 ## 17. Test Suite & Verification
 
-### Test Coverage Summary (171 tests passing)
-| Test File | Tests | Status |
-|---|---|---|
-| `test_auth.py` | 27 | **PASSED** |
-| `test_invites.py` | 26 | **PASSED** |
-| `test_platform.py` | 20 | **PASSED** |
-| `test_documents.py` | 29 | **PASSED** |
-| `test_document_service.py` | 18 | **PASSED** |
-| `test_storage.py` | 22 | **PASSED** |
-| `test_ingestion_worker.py` | 17 | **PASSED** |
-| `test_health.py` | 4 | **PASSED** |
-| `test_settings.py` | 3 | **PASSED** |
-| **Total** | **171** | **ALL PASSED** |
+### Historical test coverage (not current sign-off)
 
-### Verified Fixes
-| Priority | Fix | Files Modified |
-|---|---|---|
-| P0 | Fixed `create_tables` fixture - added `drop_all()` before `create_all()` | `tests/conftest.py` |
-| P0 | Fixed pytest-asyncio config - changed `asyncio_default_fixture_loop_scope = "function"` | `pyproject.toml` |
-| P0 | Added missing model imports in conftest.py before `create_all` | `tests/conftest.py` |
-| P0 | Fixed duplicate index `ix_audit_log_request_id` in AuditLog model | `backend/app/models/audit.py` |
-| P0 | Commented out IVFFlat index exceeding pgvector 2000-dim limit | `backend/app/models/chunk.py` |
-| P0 | Fixed `process_job` to increment `attempts` on retry | `backend/app/workers/ingestion_worker.py` |
-| P0 | Fixed superadmin tenant_id check to use UUID | `backend/app/api/v1/auth.py`, `backend/app/api/v1/documents.py` |
-| P0 | Fixed refresh token retry logic to increment attempts | `backend/app/workers/ingestion_worker.py` |
-| P0 | Fixed superadmin document access check | `backend/app/api/v1/documents.py` |
-| P0 | Added `mime_type` parameter to `save_file()` | `backend/app/services/storage.py` |
-| P0 | Fixed enum value extraction in identity resolution | `backend/app/services/identity.py` |
-| P1 | Added `get_revoked_by_family` to RefreshTokenRepository | `backend/app/repositories/user.py` |
-| P1 | Fixed refresh token reuse detection logic | `backend/app/api/v1/auth.py` |
-| P1 | Fixed platform tenant-admin duplicate slug check | `backend/app/api/v1/platform.py` |
-| P1 | Fixed platform tests tenant fixture usage | `tests/test_platform.py` |
-| P1 | Fixed document cross-tenant FK violations | `tests/conftest.py` |
-| P1 | Fixed invite tests FK violations & check constraints | `tests/test_invites.py` |
-| P1 | Fixed document service tests tenant fixture | `tests/test_document_service.py` |
-| P1 | Fixed document tests superadmin token check | `tests/test_documents.py` |
-| P1 | Fixed document tests FK violations | `tests/test_documents.py` |
-| P1 | Fixed storage tests mime_type parameter | `tests/test_storage.py` |
-| P1 | Fixed pytest-asyncio config (function scope) | `pyproject.toml` |
-| P1 | Fixed all test fixtures to use flush instead of commit | `tests/conftest.py` |
-| P1 | Fixed ingestion worker tests FK violations & imports | `tests/test_ingestion_worker.py` |
+The following 171-test result was reported before the B4 database-isolation incident. It must not be treated as proof that the current branch or database is healthy.
 
-### Test Commands
+| Test File | Historical tests | Historical status |
+|---|---:|---|
+| `test_auth.py` | 27 | Passed |
+| `test_invites.py` | 26 | Passed |
+| `test_platform.py` | 20 | Passed |
+| `test_documents.py` | 29 | Passed |
+| `test_document_service.py` | 18 | Passed |
+| `test_storage.py` | 22 | Passed |
+| `test_ingestion_worker.py` | 17 | Passed |
+| `test_health.py` | 4 | Passed |
+| `test_settings.py` | 3 | Passed |
+| **Total** | **171** | **Historical report only** |
+
+### Critical test-safety rule
+
+- `tests/conftest.py` was identified as calling `drop_all()` and `create_all()` in a session-scoped fixture. This can destroy/recreate the schema if its engine points at the development database.
+- `backend/clean_db.py`, `backend/reset_db.py`, and `backend/reset_db3.py` were identified as potentially destructive scripts. Never execute them against the development database.
+- Before running pytest, inspect all fixtures, test settings, environment loading, and database URLs.
+- Destructive test setup is permitted only against a separately provisioned, explicitly named disposable test database (for example `multi_tenant_rag_test`), with a hard guard that checks the database name and refuses any other target.
+- Do not silently fall back from a test database URL to `DATABASE_URL` or the development database URL.
+- Do not run the full test suite until this isolation guard is implemented and verified.
+- RLS integration tests must connect as a non-owner, non-superuser role such as `rag_test`, with no `BYPASSRLS` and no membership in `rag_migrate` or `rag_platform`.
+- Test tenant context through the centralized transaction-local helper (e.g. `set_tenant_context()`), not ad hoc session-level settings.
+- Use real PostgreSQL for RLS and connection-pool isolation tests; SQLite and mocked sessions do not verify PostgreSQL RLS.
+
+### Required verification before B4 sign-off
+
+1. Verify the exact database name, server address, port, and database role for app, migration, test, and platform connections.
+2. Confirm test setup cannot connect destructively to `multi_tenant_rag`.
+3. Recover the development schema only after a verified backup and a recovery rehearsal on a disposable database.
+4. Confirm the migration chain creates all expected tables from an empty disposable database.
+5. Verify RLS and FORCE RLS catalog flags and effective policies on every intended tenant-protected table.
+6. Verify Tenant A cannot read or write Tenant B rows; missing tenant context denies access.
+7. Verify NULL-tenant platform invites are inaccessible to ordinary app/test roles.
+8. Verify app/test roles cannot `SET ROLE` to `rag_platform` and cannot bypass RLS.
+9. Verify transaction-local tenant context does not leak across pooled connections after commit, rollback, exceptions, or cancellation.
+10. Run the full suite only against its designated test database and record the exact command, database target, and pytest summary.
+
+### Test commands
+
+Do not run these until test database isolation has been verified:
+
 ```bash
-# Run all tests
-cd /home/smitsangani/Multi-tenant-rag/multi-tenant-rag && python -m pytest tests/ -v
+# Run all tests (only after confirming the test DB guard)
+python -m pytest tests/ -v
 
-# Run specific test file
+# Run a specific test file (only with safe test DB configuration)
 python -m pytest tests/test_auth.py -v
 
-# Run with coverage
+# Run with coverage (only with safe test DB configuration)
 python -m pytest tests/ --cov=app --cov-report=term-missing
-
-# Run only passing tests
-python -m pytest tests/test_health.py tests/test_settings.py -v
-
-# Verify consistent passes
-for i in 1 2 3; do python -m pytest tests/ --tb=no -q; done
 ```
 
-### Verified Results
-- **171 tests passing** consistently across 3 consecutive runs
-- 0 failures, 0 errors, 1 warning (argon2 deprecation - cosmetic)
-- All test modules passing: auth, invites, platform, documents, document_service, storage, ingestion_worker, health, settings
-- No flaky tests detected across 3 consecutive full suite runs
+## 18. Database roles, RLS and recovery safety
+
+### Intended role separation
+
+| Role | Purpose | Required security posture |
+|---|---|---|
+| `rag_migrate` | Alembic/schema migrations and table ownership | Dedicated migration credentials; never used by normal app requests or RLS tests |
+| `rag_app` | Normal API and worker runtime | No superuser, no `BYPASSRLS`, no table ownership, no membership/ability to `SET ROLE` to privileged roles |
+| `rag_test` | PostgreSQL RLS integration tests | No superuser, no `BYPASSRLS`, no table ownership, no membership/ability to `SET ROLE` to `rag_migrate` or `rag_platform` |
+| `rag_platform` | Narrowly scoped platform-level operations that genuinely require RLS bypass | Highly protected separate credentials and pool; `BYPASSRLS` is extremely privileged; never reachable by ordinary tenant request data |
+
+`FORCE ROW LEVEL SECURITY` subjects the table owner to RLS during ordinary access, but superusers and roles with `BYPASSRLS` still bypass RLS. Verify actual role attributes and membership in PostgreSQL; do not infer them from configuration names.
+
+### Database incident guardrails
+
+- Current known development target: database `multi_tenant_rag`, host `192.168.2.231`, port `5432`.
+- Treat this target as protected production-like development data. Tests and reset scripts must never drop or recreate its schema.
+- Back up the database before any recovery attempt. Preserve the backup separately and verify that it can be read.
+- `alembic_version` alone does not prove that application tables exist. A head revision marker with missing tables is a schema/revision mismatch.
+- Do not use `alembic stamp` to conceal the mismatch. Do not blindly run `alembic upgrade head`; if the revision is already at head, Alembic may do nothing.
+- Rehearse schema recovery on a disposable database using the actual migration chain. Compare expected tables, indexes, constraints, extensions, RLS flags, policies, and grants before proposing a development-database recovery.
+- Never run `drop_all()`, `create_all()` after a destructive drop, `DROP SCHEMA ... CASCADE`, `TRUNCATE`, reset scripts, or destructive migrations against the protected development database.
+- Require explicit user approval before any command that changes the protected development database, PostgreSQL roles/grants, or migration revision state.
+
+### Known destructive or high-risk code locations (inspect before execution)
+
+- `tests/conftest.py` — reported session fixture calls `drop_all()` and `create_all()`.
+- `backend/clean_db.py` — reported `Base.metadata.drop_all()`.
+- `backend/reset_db.py` — reported drop/recreate behavior.
+- `backend/reset_db3.py` — reported `DROP SCHEMA public CASCADE`.
+These files must be reviewed and guarded. Do not execute them against `multi_tenant_rag`.
+

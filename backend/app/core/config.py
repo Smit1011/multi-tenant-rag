@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     debug: bool = True
 
     database_url: str = "postgresql+asyncpg://rag_app:change_me@localhost:5432/multi_tenant_rag"
+    database_migration_url: str = "postgresql+asyncpg://rag_migrate:migrate_strong_pass@localhost:5432/multi_tenant_rag"
     database_echo: bool = False
 
     jwt_secret_key: str = "dev-only-insecure-secret-change-me"

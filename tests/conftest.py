@@ -11,12 +11,12 @@ import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncSession, AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from app.main import app
+from app.core.config import get_settings
 from app.core.security import hash_password
-from app.db.engine import engine
 from app.db.session import get_db as get_db_session
 from app.db.base import Base
 from app.models.document import Document, DocumentStatus
@@ -29,7 +29,8 @@ from app.models.chunk import Chunk, EmbeddingMeta
 from app.models.job import IngestionJob, JobStatus
 from app.models.audit import AuditLog
 from app.api.deps import get_db as get_db_dep
-
+from app.db.engine import engine
+from app.db.session import get_db as get_db_session, set_tenant_context
 
 SYSTEM_TENANT_ID = UUID("00000000-0000-0000-0000-000000000000")
 
@@ -46,33 +47,47 @@ def disable_rate_limit():
 
 @pytest_asyncio.fixture(scope="session", autouse=True)
 async def create_tables() -> AsyncIterator[None]:
-    """Create all tables once at the start of the test session."""
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    # Create system tenant for superadmin tests
-    async with engine.begin() as conn:
-        await conn.execute(
-            text(
-                "INSERT INTO tenants (id, name, slug, status, created_at, updated_at) "
-                "VALUES (:id, 'System', 'system', 'active', NOW(), NOW()) "
-                "ON CONFLICT (id) DO NOTHING"
-            ),
-            {"id": SYSTEM_TENANT_ID},
-        )
-    yield
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
+    """Create all tables once at the start of the test session using migration user."""
+    settings = get_settings()
+    # Use migration URL with rag_migrate user for table creation
+    test_engine = create_async_engine(
+        settings.database_migration_url,
+        poolclass=NullPool,
+    )
+    try:
+        async with test_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+        async with test_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        # Create system tenant for superadmin tests
+        async with test_engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO tenants (id, name, slug, status, created_at, updated_at) "
+                    "VALUES (:id, 'System', 'system', 'active', NOW(), NOW()) "
+                    "ON CONFLICT (id) DO NOTHING"
+                ),
+                {"id": SYSTEM_TENANT_ID},
+            )
+        yield
+    finally:
+        async with test_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+        await test_engine.dispose()
 
 
 @pytest_asyncio.fixture(scope="function")
 async def db() -> AsyncIterator[AsyncSession]:
     """Create a fresh database session for each test with transaction rollback."""
+    # Use the default app engine (rag_app) for test sessions
     async with engine.connect() as conn:
         transaction = await conn.begin()
-        session = AsyncSession(bind=conn, expire_on_commit=False, join_transaction_mode="create_savepoint")
-
+        # Create session with proper transaction handling
+        session = AsyncSession(
+            bind=conn, 
+            expire_on_commit=False, 
+            join_transaction_mode="create_savepoint"
+        )
         try:
             yield session
         finally:
@@ -95,7 +110,7 @@ async def tenant(db: AsyncSession) -> Tenant:
     tenant = Tenant(
         id=uuid4(),
         name="Test Tenant",
-        slug="test-tenant",
+        slug=f"test-tenant-{uuid4().hex[:8]}",
         status="active",
     )
     db.add(tenant)
@@ -109,7 +124,7 @@ async def tenant2(db: AsyncSession) -> Tenant:
     tenant = Tenant(
         id=uuid4(),
         name="Second Tenant",
-        slug="second-tenant",
+        slug=f"second-tenant-{uuid4().hex[:8]}",
         status="active",
     )
     db.add(tenant)

@@ -37,7 +37,8 @@ target_metadata = Base.metadata
 
 def get_database_url() -> str:
     settings = get_settings()
-    return settings.database_url
+    # Use migration URL for alembic operations (requires elevated privileges)
+    return getattr(settings, 'database_migration_url', settings.database_url)
 
 
 def run_migrations_offline() -> None:

@@ -16,6 +16,7 @@ from app.models.document import Document, DocumentStatus
 from app.models.tenant import Tenant, TenantMember, MemberRole, MemberStatus
 from app.models.user import User
 from app.core.security import hash_password
+from app.db.session import set_tenant_context
 
 
 settings = get_settings()
@@ -32,11 +33,13 @@ TestSessionFactory = sessionmaker(test_engine, class_=AsyncSession, expire_on_co
 async def isolated_session():
     """Create an isolated session with its own connection."""
     async with test_engine.connect() as conn:
+        transaction = await conn.begin()
         session = AsyncSession(bind=conn, expire_on_commit=False, join_transaction_mode="create_savepoint")
         try:
             yield session
         finally:
             await session.close()
+            await transaction.rollback()
 
 
 @pytest.fixture
