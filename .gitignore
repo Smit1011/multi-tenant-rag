@@ -25,4 +25,4 @@ backend/storage/*
 # OS
 .DS_Store
 Thumbs.db
-# rag/ingestion/output/
+rag/ingestion/output/
