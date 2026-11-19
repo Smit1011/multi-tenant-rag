@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from uuid import UUID, uuid4
 
+import pytest_asyncio
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
@@ -20,7 +20,20 @@ from app.models.user import User, RefreshToken
 from app.core.security import hash_password
 
 # Get test database URL from environment
-TEST_DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql+asyncpg://rag_test:test_pass@192.168.2.231:5432/multi_tenant_rag")
+from app.core.config import get_settings
+from app.db.safety import require_test_database
+
+settings = get_settings()
+
+if not settings.test_database_url:
+    raise RuntimeError("TEST_DATABASE_URL is not configured.")
+
+TEST_DATABASE_URL = settings.test_database_url
+require_test_database(
+    TEST_DATABASE_URL,
+    "RLS test connection",
+    expected_username="rag_test",
+)
 
 # Create test engine for rag_test user
 test_engine = create_async_engine(
@@ -29,20 +42,6 @@ test_engine = create_async_engine(
     pool_size=5,
     max_overflow=10,
 )
-TestSessionFactory = sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
-
-
-@pytest.fixture
-async def db():
-    """Create a test database session with transaction rollback."""
-    async with test_engine.connect() as conn:
-        transaction = await conn.begin()
-        async with TestSessionFactory(bind=conn) as session:
-            try:
-                yield session
-            finally:
-                await session.close()
-                await transaction.rollback()
 
 
 async def _create_tenant(db, name: str):
@@ -325,3 +324,8 @@ class TestRLSContextLifecycle:
         # Context cleared - no rows
         result = await db.execute(select(Document).where(Document.tenant_id == tenant_a.id))
         assert len(result.scalars().all()) == 0
+
+@pytest_asyncio.fixture(scope="module", autouse=True)
+async def dispose_test_engine():
+    yield
+    await test_engine.dispose()

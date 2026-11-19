@@ -7,11 +7,11 @@ from pathlib import Path
 from alembic import context
 from sqlalchemy import pool
 from sqlalchemy.ext.asyncio import create_async_engine
-
 # Add backend to path
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_DIR))
 
+from app.db.safety import require_test_database
 from app.core.config import get_settings
 from app.db.base import Base
 from app.models import __all__ as all_models  # noqa: F401
@@ -37,9 +37,23 @@ target_metadata = Base.metadata
 
 def get_database_url() -> str:
     settings = get_settings()
-    # Use migration URL for alembic operations (requires elevated privileges)
-    return getattr(settings, 'database_migration_url', settings.database_url)
 
+    # Alembic must have an explicitly configured migration target.
+    database_url = settings.test_migration_database_url
+
+    if not database_url:
+        raise RuntimeError(
+            "TEST_MIGRATION_DATABASE_URL is required for Alembic. "
+            "Refusing to fall back to DATABASE_MIGRATION_URL or DATABASE_URL."
+        )
+
+    require_test_database(
+        database_url,
+        "Alembic migration",
+        expected_username="rag_migrate",
+    )
+
+    return database_url
 
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode."""

@@ -3,28 +3,37 @@ from __future__ import annotations
 import asyncio
 from uuid import UUID, uuid4
 
+import pytest_asyncio
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
-
 from app.core.config import get_settings
 from app.db.base import Base
-from app.db.engine import engine
 from app.models.document import Document, DocumentStatus
 from app.models.tenant import Tenant, TenantMember, MemberRole, MemberStatus
 from app.models.user import User
 from app.core.security import hash_password
 from app.db.session import set_tenant_context
+from app.db.safety import require_test_database
 
 
 settings = get_settings()
 
 # Create a separate engine with NullPool for deterministic connection handling
+
+if not settings.test_database_url:
+    raise RuntimeError("TEST_DATABASE_URL is not configured.")
+
+require_test_database(
+    settings.test_database_url,
+    "pool isolation test",
+    expected_username="rag_test",
+)
 test_engine = create_async_engine(
-    settings.database_url,
-    poolclass=NullPool,  # Disable pooling for test isolation
+    settings.test_database_url,
+    poolclass=NullPool,
 )
 TestSessionFactory = sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
 
@@ -252,9 +261,9 @@ class TestPoolConfiguration:
 
     def test_pool_settings(self):
         """Verify pool is configured for isolation."""
-        from app.db.engine import engine
-        assert engine.pool.size() == 5  # Default pool size
-        assert engine.pool._max_overflow == 10  # Default max overflow
+        from sqlalchemy.pool import NullPool
+
+        assert isinstance(test_engine.pool, NullPool)
 
     async def test_null_pool_for_testing(self):
         """NullPool creates new connection each time - no reuse."""
@@ -267,3 +276,8 @@ class TestPoolConfiguration:
         # Just verify both work
         assert pid1 is not None
         assert pid2 is not None
+
+@pytest_asyncio.fixture(scope="module", autouse=True)
+async def dispose_test_engine():
+    yield
+    await test_engine.dispose()

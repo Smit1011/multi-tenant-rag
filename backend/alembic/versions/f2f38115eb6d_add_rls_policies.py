@@ -448,4 +448,5 @@ def downgrade() -> None:
     op.execute("DROP FUNCTION IF EXISTS app.current_tenant_id()")
 
     # Drop app schema
-    op.execute("DROP SCHEMA IF EXISTS app")
+    # Preserve the app schema; it may contain shared database functions.
+    # Drop only the functions created by this migration.

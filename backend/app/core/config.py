@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     database_migration_url: str = "postgresql+asyncpg://rag_migrate:migrate_strong_pass@localhost:5432/multi_tenant_rag"
     database_echo: bool = False
 
+    test_database_url: str | None = None
+    test_migration_database_url: str | None = None
+
     jwt_secret_key: str = "dev-only-insecure-secret-change-me"
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
