@@ -366,20 +366,24 @@ async def accept_invite(
     expires_at = datetime.now(timezone.utc) + timedelta(days=settings.refresh_token_expire_days)
     await refresh_repo.create(user.id, tenant_id, refresh_hash, family_id, expires_at)
 
-    return {
-        "access_token": access_token,
-        "refresh_token": refresh_token,
-        "token_type": "bearer",
-        "expires_in": settings.access_token_expire_minutes * 60,
-    }
-
-    # Audit log: invite accept
-    audit_log(
+        # Audit log: invite accept
+    await audit_log(
         db=db,
         tenant_id=tenant_id,
         user_id=user.id,
         event_type="invite.accept",
         request_id=uuid4(),
         ip=None,
-        metadata={"invite_id": str(invite.id), "invite_type": invite.invite_type.value, "role": invite.role},
+        metadata={
+            "invite_id": str(invite.id),
+            "invite_type": invite.invite_type.value,
+            "role": invite.role,
+        },
     )
+
+    return {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "token_type": "bearer",
+        "expires_in": settings.access_token_expire_minutes * 60,
+    }

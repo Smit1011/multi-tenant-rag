@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Optional
 from uuid import UUID
+import uuid
 
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -161,7 +162,11 @@ class TenantRepository:
         return result.scalar_one_or_none()
 
     async def create(self, name: str, slug: str) -> Tenant:
-        tenant = Tenant(name=name, slug=slug)
+        tenant = Tenant(
+            id=uuid.uuid4(),
+            name=name,
+            slug=slug,
+        )
         self.db.add(tenant)
         await self.db.flush()
         return tenant
