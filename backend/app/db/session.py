@@ -6,9 +6,25 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.db.engine import engine
+from app.db.engine import engine, get_platform_engine, platform_engine
 
 async_session_factory = async_sessionmaker(engine, expire_on_commit=False)
+app_session_factory = async_session_factory
+
+platform_session_factory: async_sessionmaker[AsyncSession] | None = (
+    async_sessionmaker(platform_engine, expire_on_commit=False)
+    if platform_engine is not None
+    else None
+)
+
+
+def get_platform_session_factory() -> async_sessionmaker[AsyncSession]:
+    """Return the platform session factory or raise if not configured."""
+    if platform_session_factory is None:
+        raise RuntimeError(
+            "Platform session factory is unavailable because DATABASE_PLATFORM_URL is not configured."
+        )
+    return platform_session_factory
 
 
 async def set_tenant_context(session: AsyncSession, tenant_id: UUID) -> None:
@@ -24,9 +40,10 @@ async def set_tenant_context(session: AsyncSession, tenant_id: UUID) -> None:
 
 
 async def clear_tenant_context(session: AsyncSession) -> None:
-    """Clear transaction-local tenant context."""
+    """Clear transaction-local tenant context safely."""
     try:
-        await session.execute(text("SELECT set_config('app.tenant_id', '', true)"))
+        if session.is_active and session.in_transaction():
+            await session.execute(text("SELECT set_config('app.tenant_id', '', true)"))
     except Exception:
         pass
 
@@ -35,21 +52,57 @@ async def get_db() -> AsyncIterator[AsyncSession]:
     async with async_session_factory() as session:
         try:
             yield session
-            await session.commit()
+            if session.in_transaction():
+                await session.commit()
         except Exception:
-            await session.rollback()
+            if session.in_transaction():
+                await session.rollback()
             raise
         finally:
-            # Clear tenant context after commit/rollback
-            try:
-                await clear_tenant_context(session)
-            except Exception:
-                pass
+            if session.in_transaction():
+                await session.rollback()
+            await session.close()
+
+
+async def get_platform_db() -> AsyncIterator[AsyncSession]:
+    """Dependency providing a dedicated database session authenticated as rag_platform."""
+    factory = get_platform_session_factory()
+    async with factory() as session:
+        try:
+            yield session
+            if session.in_transaction():
+                await session.commit()
+        except Exception:
+            if session.in_transaction():
+                await session.rollback()
+            raise
+        finally:
+            if session.in_transaction():
+                await session.rollback()
+            await session.close()
 
 
 async def check_db_connection() -> None:
     async with engine.connect() as connection:
-        await connection.execute(text("SELECT 1"))
+        result = await connection.execute(
+            text(
+                "SELECT current_user, rolbypassrls "
+                "FROM pg_roles "
+                "WHERE rolname = current_user"
+            )
+        )
+        row = result.first()
+        if row:
+            user, bypassrls = row[0], row[1]
+            if bypassrls:
+                raise RuntimeError(
+                    f"Security violation: normal application database connection '{user}' has BYPASSRLS enabled. "
+                    "Only 'rag_platform' may have BYPASSRLS."
+                )
+            if user in ("postgres", "rag_migrate", "rag_platform"):
+                raise RuntimeError(
+                    f"Security violation: normal application database connection cannot use privileged role '{user}'."
+                )
 
 
 class TenantAwareSession:

@@ -8,7 +8,7 @@ from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_superadmin, get_db
+from app.api.deps import get_current_superadmin, get_platform_db
 from app.core.config import get_settings
 from app.core.security import generate_token_hash, hash_token
 from app.models.invite import Invite, InviteStatus, InviteType
@@ -62,7 +62,7 @@ TenantListResponse.model_rebuild()
 async def invite_tenant_admin(
     request: TenantAdminInviteRequest,
     current_superadmin: dict = Depends(get_current_superadmin),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_platform_db),
 ) -> TenantAdminInviteResponse:
     """Invite a tenant admin to create a new tenant."""
     tenant_repo = TenantRepository(db)
@@ -128,7 +128,7 @@ async def list_tenant_admin_invites(
     skip: int = 0,
     limit: int = 50,
     current_superadmin: dict = Depends(get_current_superadmin),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_platform_db),
 ) -> dict:
     """List all tenant_admin invites."""
     stmt = (
@@ -169,7 +169,7 @@ async def list_tenants(
     limit: int = 50,
     status_filter: str = "active",
     current_superadmin: dict = Depends(get_current_superadmin),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_platform_db),
 ) -> TenantListResponse:
     """List all tenants with stats."""
     stmt = select(Tenant).where(Tenant.deleted_at.is_(None))
@@ -224,7 +224,7 @@ async def list_tenants(
 async def get_tenant(
     tenant_id: UUID,
     current_superadmin: dict = Depends(get_current_superadmin),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_platform_db),
 ) -> TenantResponse:
     """Get tenant details with stats."""
     tenant = await db.get(Tenant, tenant_id)
@@ -264,7 +264,7 @@ async def update_tenant(
     tenant_id: UUID,
     request: TenantUpdateRequest,
     current_superadmin: dict = Depends(get_current_superadmin),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_platform_db),
 ) -> TenantResponse:
     """Update tenant status (active/suspended/deleted)."""
     tenant = await db.get(Tenant, tenant_id)
@@ -294,7 +294,7 @@ async def delete_tenant(
     tenant_id: UUID,
     force: bool = False,
     current_superadmin: dict = Depends(get_current_superadmin),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_platform_db),
 ) -> None:
     """Delete tenant (soft delete by default, hard delete with force=true)."""
     tenant = await db.get(Tenant, tenant_id)

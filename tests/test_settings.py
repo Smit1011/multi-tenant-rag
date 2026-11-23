@@ -24,3 +24,14 @@ def test_upload_types_are_normalized() -> None:
     settings = Settings(allowed_upload_types="PDF, Docx ,md")
 
     assert settings.allowed_upload_type_list == ["pdf", "docx", "md"]
+
+
+def test_database_platform_url_setting() -> None:
+    settings = Settings(
+        database_platform_url="postgresql+asyncpg://rag_platform:secret@localhost:5432/multi_tenant_rag",
+        test_database_platform_url="postgresql+asyncpg://rag_platform:secret@localhost:5432/multi_tenant_rag_test",
+    )
+
+    assert settings.database_platform_url == "postgresql+asyncpg://rag_platform:secret@localhost:5432/multi_tenant_rag"
+    assert settings.test_database_platform_url == "postgresql+asyncpg://rag_platform:secret@localhost:5432/multi_tenant_rag_test"
+

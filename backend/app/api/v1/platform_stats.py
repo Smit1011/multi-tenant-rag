@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_superadmin, get_db
+from app.api.deps import get_current_superadmin, get_platform_db
 from app.models.tenant import Tenant, TenantMember
 from app.models.document import Document
 from app.models.chunk import Chunk
@@ -17,7 +17,7 @@ router = APIRouter(prefix="/platform", tags=["platform"])
 @router.get("/stats", response_model=PlatformStatsResponse)
 async def get_platform_stats(
     current_superadmin: dict = Depends(get_current_superadmin),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_platform_db),
 ) -> PlatformStatsResponse:
     """Get platform-wide statistics (superadmin only)."""
     # Total tenants

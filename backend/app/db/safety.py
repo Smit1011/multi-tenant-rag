@@ -29,3 +29,16 @@ def require_test_database(
             f"Refusing {operation}: expected role '{expected_username}', "
             f"got '{url.username}'."
         )
+
+
+DISALLOWED_APP_ROLES = {"postgres", "rag_migrate", "rag_platform"}
+
+
+def validate_app_database_role(database_url: str) -> None:
+    """Ensure the normal application engine does not connect as a privileged or bypass role."""
+    url = make_url(database_url)
+    if url.username in DISALLOWED_APP_ROLES:
+        raise RuntimeError(
+            f"Security violation: normal application engine cannot connect as privileged role '{url.username}'. "
+            f"It must use 'rag_app' (or 'rag_test' for testing)."
+        )

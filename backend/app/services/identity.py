@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.group import Group, GroupMember
-from app.models.tenant import Tenant, TenantMember, MemberRole, MemberStatus
+from app.models.tenant import Tenant, TenantMember, MemberRole, MemberStatus, TenantStatus
 from app.models.user import User
 
 
@@ -35,9 +35,15 @@ async def resolve_identity(
     tenant_id: UUID,
 ) -> IdentityContext | None:
     """Resolve full identity context for a user in a tenant."""
+    # Ensure transaction and tenant context are set before tenant-protected queries
+    from app.db.session import set_tenant_context
+    if not db.in_transaction():
+        await db.begin()
+    await set_tenant_context(db, tenant_id)
+
     # Get user
     user = await db.get(User, user_id)
-    if not user or not user.is_active:
+    if not user or not user.is_active or user.deleted_at is not None:
         return None
 
     # Get tenant membership
@@ -48,12 +54,12 @@ async def resolve_identity(
     )
     result = await db.execute(stmt)
     member = result.scalar_one_or_none()
-    if not member or member.status != MemberStatus.active:
+    if not member or member.status != MemberStatus.active or member.deleted_at is not None:
         return None
 
     # Get tenant
     tenant = await db.get(Tenant, tenant_id)
-    if not tenant or tenant.status != "active":
+    if not tenant or (tenant.status != TenantStatus.active and tenant.status != "active") or tenant.deleted_at is not None:
         return None
 
     # Get groups

@@ -27,7 +27,7 @@ from app.models.invite import Invite, InviteStatus, InviteType
 from app.models.chunk import Chunk, EmbeddingMeta
 from app.models.job import IngestionJob, JobStatus
 from app.models.audit import AuditLog
-from app.api.deps import get_db as get_db_dep
+from app.api.deps import get_db as get_db_dep, get_platform_db as get_platform_db_dep
 from app.db.session import get_db as get_db_session, set_tenant_context
 from app.db.safety import require_test_database
 
@@ -134,6 +134,7 @@ async def db() -> AsyncIterator[AsyncSession]:
 async def client(db: AsyncSession) -> AsyncIterator[httpx.AsyncClient]:
     """Create a test client with database dependency override."""
     app.dependency_overrides[get_db_dep] = lambda: db
+    app.dependency_overrides[get_platform_db_dep] = lambda: db
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as test_client:
         yield test_client

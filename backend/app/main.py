@@ -10,7 +10,7 @@ from app.api.v1 import auth, invites, platform, documents, tenants, groups, grou
 from app.core.config import get_settings
 from app.core.logging import configure_logging, get_logger
 from app.core.rate_limit import setup_rate_limiting
-from app.db.engine import engine
+from app.db.engine import dispose_engines, engine
 from app.db.session import check_db_connection
 from app.middleware.request_id import RequestIdMiddleware
 
@@ -25,7 +25,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     if not settings.is_production and settings.jwt_secret_key.startswith("dev-only"):
         logger.warning("insecure development JWT secret in use; set JWT_SECRET_KEY")
     yield
-    await engine.dispose()
+    await dispose_engines()
     logger.info("shutdown complete")
 
 
