@@ -9,7 +9,7 @@ class FAISSRetriever:
         self.indexer = FAISSIndexer(index_dir, embedder.dimension)
         self.embedder = embedder
 
-    def retrieve(self, query: str, identity: QueryIdentity, k: int = 7, search_k: int = 50) -> tuple[List[Dict[str, Any]], int]:
+    def retrieve(self, query: str, identity: QueryIdentity, k: int = 15, search_k: Optional[int] = None) -> tuple[List[Dict[str, Any]], int]:
         """
         Retrieve chunks using metadata-first filtering, then FAISS search.
         
@@ -25,29 +25,34 @@ class FAISSRetriever:
         all_metadata = self.indexer.metadata
         
         # 3. Metadata filter - find indices of authorized chunks BEFORE vector search
+        # search_k=None means search ALL authorized chunks
         filtered_indices = self._metadata_filter(identity, search_k)
         
         if not filtered_indices:
             return [], 0
         
         # 4. FAISS search only on filtered indices
-        candidates = self.indexer.search_filtered(query_vector, filtered_indices, search_k)
+        # If search_k is None, search all filtered indices
+        effective_search_k = search_k if search_k is not None else len(filtered_indices)
+        candidates = self.indexer.search_filtered(query_vector, filtered_indices, effective_search_k)
         
         # 5. ACL filter as final safety check
         authorized, blocked = filter_chunks(candidates, identity, k)
         
         return authorized, blocked
     
-    def _metadata_filter(self, identity: QueryIdentity, max_candidates: int) -> List[int]:
+    def _metadata_filter(self, identity: QueryIdentity, max_candidates: Optional[int] = None) -> List[int]:
         """
         Filter metadata by tenant + clearance + groups BEFORE vector search.
         Returns list of FAISS indices that pass metadata filter.
+        max_candidates=None means no limit (return all matching).
         """
         filtered = []
+        limit = max_candidates if max_candidates is not None else len(self.indexer.metadata)
         for i, meta in enumerate(self.indexer.metadata):
             if self._metadata_matches_identity(meta, identity):
                 filtered.append(i)
-                if len(filtered) >= max_candidates:
+                if len(filtered) >= limit:
                     break
         return filtered
     
@@ -72,8 +77,19 @@ class FAISSRetriever:
             # Public/Internal: loose check - if any default role matches
             default_roles = ["member", "admin", "owner"]
             effective_roles = meta.get('allowed_roles', []) or default_roles
+        elif sensitivity == 2:
+            # Confidential: if clearance >= 2, allow default roles
+            if identity.clearance >= 2:
+                effective_roles = ["member", "admin", "owner"]
+            else:
+                effective_roles = meta.get('allowed_roles', [])
+        elif sensitivity == 3:
+            # Restricted: if clearance >= 3, allow default roles
+            if identity.clearance >= 3:
+                effective_roles = ["member", "admin", "owner"]
+            else:
+                effective_roles = meta.get('allowed_roles', [])
         else:
-            # Confidential/Restricted: strict check
             effective_roles = meta.get('allowed_roles', [])
         
         if effective_roles and identity.role not in effective_roles:

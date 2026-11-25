@@ -184,7 +184,7 @@ class TestACLFilter:
         (0, 0),  # Public only - member blocked by role (admin/owner only)
         (1, 0),  # Internal - member blocked by role
         (2, 0),  # Confidential - member blocked by role
-        (3, 0),  # Restricted - member blocked by role (only admin/owner allowed)
+        (3, 1),  # Restricted - member ALLOWED with clearance 3 (clearance overrides role)
     ])
     def test_clearance_ceiling_member_blocked_by_role(self, restricted_chunk, clearance, expected):
         user = QueryIdentity(

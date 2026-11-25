@@ -1,5 +1,6 @@
 import json
 import hashlib
+import numpy as np
 from pathlib import Path
 from typing import Dict, Any, List
 from rag.ingestion.parsers import get_parser
@@ -8,6 +9,7 @@ from rag.ingestion.acl_tagger import ACLTagger
 from rag.ingestion.state_tracker import StateTracker
 from rag.ingestion.embedder import Embedder
 from rag.ingestion.faiss_indexer import FAISSIndexer
+from rag.retrieval.bm25_indexer import BM25Indexer
 
 DATASET_DIR = Path("/home/janmejaysinh/Desktop/Multi-tenant-rag/dataset/acme_dataset")
 ACL_MAP_FILE = Path("/home/janmejaysinh/Desktop/Multi-tenant-rag/dataset/dataset_acl_map.json")
@@ -15,6 +17,7 @@ OUTPUT_DIR = Path(__file__).parent / "output"
 CHUNKS_FILE = OUTPUT_DIR / "chunks.json"
 STATE_FILE = OUTPUT_DIR / "ingestion_state.json"
 FAISS_DIR = OUTPUT_DIR / "faiss_index"
+BM25_DIR = OUTPUT_DIR / "bm25_index"
 
 def load_acl_map() -> Dict[str, Dict[str, Any]]:
     with open(ACL_MAP_FILE, 'r') as f:
@@ -45,6 +48,7 @@ def run_ingestion():
     embedder = Embedder()
     state_tracker = StateTracker(STATE_FILE)
     faiss_indexer = FAISSIndexer(FAISS_DIR, embedder.dimension)
+    bm25_indexer = BM25Indexer(BM25_DIR)
     
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -140,6 +144,21 @@ def run_ingestion():
                 "acl_version": c.get('acl_version', 1)
             }
         
+        def make_bm25_meta(c):
+            return {
+                "doc_id": c['doc_id'],
+                "chunk_index": c['chunk_index'],
+                "section": c['section'],
+                "content": c['content'],
+                "sensitivity": c['sensitivity'],
+                "allowed_roles": c['allowed_roles'],
+                "allowed_groups": c['allowed_groups'],
+                "allowed_users": c.get('allowed_users', []),
+                "denied_users": c.get('denied_users', []),
+                "tenant_id": "acme",
+                "acl_version": c.get('acl_version', 1)
+            }
+        
         if len(all_vectors) > 0:
             combined_vectors = np.vstack([all_vectors, vectors])
             combined_metadata = all_metadata + [make_faiss_meta(c) for c in new_chunks]
@@ -149,13 +168,21 @@ def run_ingestion():
             faiss_indexer.rebuild(vectors, faiss_metadata)
         
         faiss_indexer.save()
+        
+        all_texts = [c['content'] for c in all_chunks]
+        all_bm25_metas = [make_bm25_meta(c) for c in all_chunks]
+        bm25_indexer.build(all_texts, all_bm25_metas)
+        bm25_indexer.save()
+        
         state_tracker.save()
 
     print(f"Processed {processed_count} documents, skipped {skipped_count} unchanged")
     print(f"Total chunks: {len(all_chunks) if 'all_chunks' in locals() else len(existing_chunks)}")
     print(f"FAISS vectors: {faiss_indexer.index.ntotal}")
+    print(f"BM25 docs: {len(bm25_indexer.corpus) if bm25_indexer.corpus else 0}")
     print(f"Output: {CHUNKS_FILE}")
     print(f"FAISS index: {FAISS_DIR}")
+    print(f"BM25 index: {BM25_DIR}")
 
     sensitivity_dist = {}
     final_chunks = all_chunks if 'all_chunks' in locals() else existing_chunks

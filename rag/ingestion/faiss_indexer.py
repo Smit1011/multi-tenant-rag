@@ -26,13 +26,6 @@ class FAISSIndexer:
             self.index = faiss.IndexFlatIP(self.dimension)
             self.metadata = []
 
-    @staticmethod
-    def _normalize(vectors: np.ndarray) -> np.ndarray:
-        """L2 normalize vectors for cosine similarity."""
-        norms = np.linalg.norm(vectors, axis=1, keepdims=True)
-        norms[norms == 0] = 1  # avoid division by zero
-        return vectors / norms
-
     def save(self):
         # Strip content field before saving metadata
         clean_metadata = []
@@ -47,9 +40,6 @@ class FAISSIndexer:
     def add(self, vectors: np.ndarray, metadatas: List[Dict[str, Any]]):
         if vectors.shape[1] != self.dimension:
             raise ValueError(f"Vector dimension {vectors.shape[1]} != index dimension {self.dimension}")
-        
-        # L2 normalize vectors for cosine similarity
-        vectors = self._normalize(vectors)
         
         start_idx = self.index.ntotal
         self.index.add(vectors)
@@ -92,10 +82,7 @@ class FAISSIndexer:
         if self.index.ntotal == 0:
             return []
         
-        # Normalize query vector for cosine similarity
-        query_vector = self._normalize(query_vector.reshape(1, -1))
-        
-        scores, indices = self.index.search(query_vector, k)
+        scores, indices = self.index.search(query_vector.reshape(1, -1), k)
         results = []
         for score, idx in zip(scores[0], indices[0]):
             if idx < len(self.metadata):
@@ -112,12 +99,9 @@ class FAISSIndexer:
         if self.index.ntotal == 0 or not filtered_indices:
             return []
         
-        # Normalize query vector for cosine similarity
-        query_vector = self._normalize(query_vector.reshape(1, -1))
-        
         # Use FAISS IDSelector for filtered search
         selector = faiss.IDSelectorArray(np.array(filtered_indices, dtype=np.int64))
-        scores, indices = self.index.search(query_vector, k, params=faiss.SearchParameters(sel=selector))
+        scores, indices = self.index.search(query_vector.reshape(1, -1), k, params=faiss.SearchParameters(sel=selector))
         
         results = []
         for score, idx in zip(scores[0], indices[0]):

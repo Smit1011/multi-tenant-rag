@@ -82,9 +82,11 @@ class TestLLM:
             "What is the CEO's salary?",  # Restricted topic
             member_identity, k=7
         )
-        # Model may say "cannot answer" or "does not contain information" - both are valid refusals
+        # Model may say "cannot answer" or "do not contain"/"does not contain" or the new standardized phrase
         assert ("cannot answer" in response.answer.lower() 
+                or "do not contain" in response.answer.lower()
                 or "does not contain" in response.answer.lower()
+                or "couldn't find a supported answer" in response.answer.lower()
                 or response.blocked_count > 0)
 
     def test_citation_validation(self, service, admin_identity):

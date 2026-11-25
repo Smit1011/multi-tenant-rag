@@ -5,9 +5,11 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from rag.ingestion.embedder import Embedder
 from rag.ingestion.faiss_indexer import FAISSIndexer
-from rag.retrieval.faiss_retriever import FAISSRetriever, QueryIdentity
+from rag.retrieval.faiss_retriever import FAISSRetriever
+from rag.retrieval.comparison_retriever import ComparisonRetriever
 from rag.retrieval.context_builder import ContextBuilder
 from rag.retrieval.prompt_builder import build_prompt
+from rag.retrieval.acl_filter import QueryIdentity
 from rag.generation.llm_client import GroqClient
 from rag.generation.citation_validator import validate_citations
 
@@ -16,6 +18,10 @@ class QueryResponse:
     answer: str
     citations: list
     blocked_count: int
+    
+    # Bifurcated results
+    semantic_results: Dict[str, Any] = None
+    bm25_results: Dict[str, Any] = None
     
     # Enhanced metrics
     query: str = ""
@@ -36,29 +42,33 @@ class QueryResponse:
 class QueryService:
     def __init__(self, index_dir: Path):
         self.embedder = Embedder()
-        self.retriever = FAISSRetriever(index_dir, self.embedder)
+        self.comparison_retriever = ComparisonRetriever(index_dir, self.embedder)
         self.context_builder = ContextBuilder()
         self.llm_client = GroqClient()
         self.encoder = tiktoken.get_encoding("cl100k_base")
 
-    async def query(self, question: str, identity: QueryIdentity, k: int = 7) -> QueryResponse:
+    async def query(self, question: str, identity: QueryIdentity, k: int = 10) -> QueryResponse:
         start_total = time.perf_counter()
         
-        # 1. RETRIEVAL: Embed + FAISS + ACL Filter
+        # 1. RETRIEVAL: Comparison (semantic + BM25)
         retrieval_start = time.perf_counter()
-        authorized_chunks, blocked = self.retriever.retrieve(question, identity, k=k)
+        results = self.comparison_retriever.retrieve(question, identity, k=k)
         retrieval_latency = (time.perf_counter() - retrieval_start) * 1000
         
-        # Get raw candidates from FAISS (before ACL filter) for debugging
-        query_vector = self.embedder.embed_single(question)
-        raw_candidates = self.retriever.indexer.search(query_vector, k=50)
+        sem_chunks = results["semantic"]["chunks"]
+        bm25_chunks = results["bm25"]["chunks"]
+        total_blocked = results["semantic"]["blocked"] + results["bm25"]["blocked"]
         
-        if not authorized_chunks:
+        # Get raw candidates from FAISS for debugging
+        query_vector = self.embedder.embed_single(question)
+        raw_candidates = self.comparison_retriever.semantic_retriever.indexer.search(query_vector, k=50)
+        
+        if not sem_chunks and not bm25_chunks:
             total_latency = (time.perf_counter() - start_total) * 1000
             return QueryResponse(
-                answer="I cannot answer based on the provided context. No accessible documents found.",
+                answer="I couldn't find a supported answer in the documents available to you.",
                 citations=[],
-                blocked_count=blocked,
+                blocked_count=total_blocked,
                 query=question,
                 identity={
                     "user_id": identity.user_id,
@@ -80,16 +90,17 @@ class QueryService:
                     } for c in raw_candidates
                 ],
                 filtered_chunks=[],
+                semantic_results=results["semantic"],
+                bm25_results=results["bm25"],
                 retrieval_latency_ms=retrieval_latency,
                 total_latency_ms=total_latency
             )
         
-        # 2. CONTEXT BUILD
+        # 2. CONTEXT BUILD - Separated with method labels
         context_build_start = time.perf_counter()
-        context, citation_map = self.context_builder.build(authorized_chunks)
+        context, citation_map = self.context_builder.build_separated(sem_chunks, bm25_chunks)
         context_build_latency = (time.perf_counter() - context_build_start) * 1000
         
-        # Count context tokens
         context_tokens = len(self.encoder.encode(context))
         
         # 3. PROMPT BUILD
@@ -116,7 +127,7 @@ class QueryService:
         return QueryResponse(
             answer=validated_answer,
             citations=citations,
-            blocked_count=blocked,
+            blocked_count=total_blocked,
             query=question,
             identity={
                 "user_id": identity.user_id,
@@ -126,7 +137,7 @@ class QueryService:
                 "groups": identity.groups
             },
             total_retrieved=len(raw_candidates),
-            authorized_chunks=len(authorized_chunks),
+            authorized_chunks=len(sem_chunks) + len(bm25_chunks),
             raw_candidates=[
                 {
                     "doc_id": c.get("doc_id"),
@@ -144,9 +155,13 @@ class QueryService:
                     "sensitivity": c.get("sensitivity"),
                     "allowed_roles": c.get("allowed_roles"),
                     "allowed_groups": c.get("allowed_groups"),
+                    "retrieval_method": c.get("retrieval_method", "unknown"),
+                    "chunk_num": c.get("chunk_num", 0),
                     "content": c.get("content", "")
-                } for c in authorized_chunks
+                } for c in sem_chunks + bm25_chunks
             ],
+            semantic_results=results["semantic"],
+            bm25_results=results["bm25"],
             context_tokens=context_tokens,
             prompt_tokens=prompt_tokens,
             output_tokens=output_tokens,
@@ -157,7 +172,7 @@ class QueryService:
             total_latency_ms=total_latency
         )
 
-    def query_sync(self, question: str, identity: QueryIdentity, k: int = 7) -> QueryResponse:
+    def query_sync(self, question: str, identity: QueryIdentity, k: int = 10) -> QueryResponse:
         import asyncio
         return asyncio.run(self.query(question, identity, k))
 
@@ -173,7 +188,7 @@ if __name__ == "__main__":
     parser.add_argument("--role", required=True, choices=["member", "admin", "owner"])
     parser.add_argument("--clearance", type=int, required=True, choices=[0, 1, 2, 3])
     parser.add_argument("--groups", default="", help="Comma-separated groups")
-    parser.add_argument("--k", type=int, default=7, help="Number of chunks to retrieve")
+    parser.add_argument("--k", type=int, default=10, help="Number of chunks per method (total 2*k)")
     parser.add_argument("--output", choices=["json", "pretty"], default="pretty")
     
     args = parser.parse_args()
@@ -216,7 +231,9 @@ if __name__ == "__main__":
         },
         "retrieved": response.total_retrieved,
         "authorized": response.authorized_chunks,
-        "blocked": response.blocked_count
+        "blocked": response.blocked_count,
+        "semantic_results": response.semantic_results,
+        "bm25_results": response.bm25_results
     }
     
     if args.output == "json":
@@ -231,22 +248,21 @@ if __name__ == "__main__":
         print("-" * 80)
         print(f"CITATIONS ({len(response.citations)}):")
         for c in response.citations:
-            print(f"  [{c['id']}] doc={c['doc_id']}, section={c['section']}, sensitivity={c['sensitivity']}")
+            method = c.get('retrieval_method', 'unknown')
+            chunk_num = c.get('chunk_num', c['id'])
+            prefix = 'S' if method == 'semantic' else 'B'
+            print(f"  [{prefix}{chunk_num}] doc={c['doc_id']}, section={c['section']}, sensitivity={c['sensitivity']}, method={method}")
         print("-" * 80)
         print(f"METRICS:")
-        print(f"  Retrieved: {result['retrieved']} -> Authorized: {result['authorized']} -> Blocked: {result['blocked_count']}")
+        print(f"  Retrieved: {result['retrieved']} -> Authorized: {result['authorized']} (S:{response.semantic_results['count']} + B:{response.bm25_results['count']}) -> Blocked: {result['blocked_count']}")
         print(f"  Tokens: Context={result['tokens']['context']} | Prompt={result['tokens']['prompt']} | Output={result['tokens']['output']}")
         print(f"  Latency (ms): Retrieval={result['latency_ms']['retrieval']} | ContextBuild={result['latency_ms']['context_build']} | LLM={result['latency_ms']['llm']} | TOTAL={result['latency_ms']['total']}")
         print("-" * 80)
-        print(f"AUTHORIZED CHUNKS ({len(response.filtered_chunks)}):")
-        for i, chunk in enumerate(response.filtered_chunks, 1):
-            print(f"  CHUNK {i}:")
-            print(f"    doc_id: {chunk['doc_id']}")
-            print(f"    section: {chunk['section']}")
-            print(f"    sensitivity: {chunk['sensitivity']}")
-            print(f"    allowed_roles: {chunk['allowed_roles']}")
-            print(f"    allowed_groups: {chunk['allowed_groups']}")
-            print(f"    content:")
-            for line in chunk['content'].split('\n'):
-                print(f"      {line}")
-            print()
+        print(f"SEMANTIC RESULTS ({response.semantic_results['count']}):")
+        for chunk in response.semantic_results['chunks']:
+            print(f"  [S{chunk['chunk_num']}] doc={chunk['doc_id']}, section={chunk['section']}, sensitivity={chunk['sensitivity']}, score={chunk.get('similarity_score', 0):.4f}")
+        print("-" * 80)
+        print(f"BM25 RESULTS ({response.bm25_results['count']}):")
+        for chunk in response.bm25_results['chunks']:
+            print(f"  [B{chunk['chunk_num']}] doc={chunk['doc_id']}, section={chunk['section']}, sensitivity={chunk['sensitivity']}, score={chunk.get('similarity_score', 0):.4f}")
+        print("-" * 80)
