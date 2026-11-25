@@ -22,6 +22,8 @@ logger = get_logger(__name__)
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     logger.info("starting %s in %s mode", settings.app_name, settings.app_env)
+    # Issue 56 (E-4): Validate production configuration on startup
+    settings.validate_production_settings()
     if not settings.is_production and settings.jwt_secret_key.startswith("dev-only"):
         logger.warning("insecure development JWT secret in use; set JWT_SECRET_KEY")
     yield

@@ -34,6 +34,17 @@ class TokenPayload(BaseModel):
     jti: str
 
 
+class RefreshTokenPayload(BaseModel):
+    sub: str
+    tenant_id: str
+    family_id: str
+    type: str = "refresh"
+    exp: int
+    iat: int
+    jti: str
+
+
+
 def hash_password(password: str) -> str:
     return argon2.hash(password)
 
@@ -101,23 +112,28 @@ def create_refresh_token(
     expire = now + (expires_delta or timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS))
     jti = secrets.token_urlsafe(16)
 
-    payload = {
-        "sub": user_id,
-        "tenant_id": tenant_id,
-        "family_id": family_id,
-        "type": "refresh",
-        "exp": int(expire.timestamp()),
-        "iat": int(now.timestamp()),
-        "jti": jti,
-    }
+    payload = RefreshTokenPayload(
+        sub=user_id,
+        tenant_id=tenant_id,
+        family_id=family_id,
+        type="refresh",
+        exp=int(expire.timestamp()),
+        iat=int(now.timestamp()),
+        jti=jti,
+    )
 
-    token = jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+    token = jwt.encode(payload.model_dump(), SECRET_KEY, algorithm=ALGORITHM)
     return token, jti
 
 
 def decode_token(token: str) -> dict[str, Any] | None:
     try:
-        return jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        return jwt.decode(
+            token,
+            SECRET_KEY,
+            algorithms=[ALGORITHM],
+            options={"require": ["exp", "iat", "sub", "type", "jti"]},
+        )
     except jwt.PyJWTError:
         return None
 

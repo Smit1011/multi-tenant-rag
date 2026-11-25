@@ -428,6 +428,60 @@ class TestACLTruthTable:
         assert result.allowed is False
         assert result.applicable_rule == "user_deny"
 
+    async def test_owner_role_cannot_override_explicit_deny(self, db: AsyncSession, tenant: Tenant, setup_acl_scenario):
+        user_id, doc = setup_acl_scenario
+
+        # User is an owner of the tenant, but has an explicit deny on this document
+        acl_user = DocumentACL(
+            document_id=doc.id,
+            tenant_id=tenant.id,
+            principal_type=ACLPrincipalType.user,
+            principal_id=user_id,
+            permission=ACLPermission.deny,
+        )
+        db.add(acl_user)
+        await db.flush()
+
+        identity = IdentityContext(
+            user_id=user_id,
+            tenant_id=tenant.id,
+            tenant_slug=tenant.slug,
+            tenant_name=tenant.name,
+            email="owner@example.com",
+            full_name=None,
+            roles=["owner"],
+            groups=[],
+            clearance=3,
+            membership_status="active",
+            acl_version=1,
+            permission_version=1,
+            is_active=True,
+        )
+        evaluator = PolicyEvaluator(db)
+        result = await evaluator.evaluate_document_access(identity, doc)
+        assert result.allowed is False
+        assert result.applicable_rule == "user_deny"
+
+        # Canonical tenant admin role also cannot override explicit deny
+        admin_identity = IdentityContext(
+            user_id=user_id,
+            tenant_id=tenant.id,
+            tenant_slug=tenant.slug,
+            tenant_name=tenant.name,
+            email="admin@example.com",
+            full_name=None,
+            roles=["admin"],
+            groups=[],
+            clearance=3,
+            membership_status="active",
+            acl_version=1,
+            permission_version=1,
+            is_active=True,
+        )
+        result_admin = await evaluator.evaluate_document_access(admin_identity, doc)
+        assert result_admin.allowed is False
+        assert result_admin.applicable_rule == "user_deny"
+
     async def test_no_matching_acl_entry(self, db: AsyncSession, tenant: Tenant, setup_acl_scenario):
         user_id, doc = setup_acl_scenario
 
@@ -482,12 +536,10 @@ class TestDefaultDeny:
     async def test_missing_identity_results_in_denial(self, db: AsyncSession, tenant: Tenant, setup_default_deny):
         user_id, doc = setup_default_deny
 
-        identity = None
         evaluator = PolicyEvaluator(db)
-        if identity is None:
-            return
-        result = await evaluator.evaluate_document_access(identity, doc)
+        result = await evaluator.evaluate_document_access(None, doc)
         assert result.allowed is False
+        assert result.applicable_rule == "default_deny"
 
     async def test_missing_tenant_context_results_in_denial(self, db: AsyncSession, tenant: Tenant, setup_default_deny):
         user_id, doc = setup_default_deny
@@ -509,6 +561,20 @@ class TestDefaultDeny:
         evaluator = PolicyEvaluator(db)
         result = await evaluator.evaluate_document_access(identity, doc)
         assert result.allowed is False
+
+    async def test_inactive_membership_rejected(self, db: AsyncSession, tenant: Tenant, setup_default_deny):
+        user_id, doc = setup_default_deny
+
+        acl = DocumentACL(document_id=doc.id, tenant_id=tenant.id, principal_type=ACLPrincipalType.user, principal_id=user_id, permission=ACLPermission.allow)
+        db.add(acl)
+        await db.flush()
+
+        for status in (MemberStatus.inactive.value, MemberStatus.pending.value):
+            identity = IdentityContext(user_id=user_id, tenant_id=tenant.id, tenant_slug=tenant.slug, tenant_name=tenant.name, email="denyuser@example.com", full_name=None, roles=["member"], groups=[], clearance=3, membership_status=status, acl_version=1, permission_version=1, is_active=True)
+            evaluator = PolicyEvaluator(db)
+            result = await evaluator.evaluate_document_access(identity, doc)
+            assert result.allowed is False
+            assert result.applicable_rule == "membership_inactive"
         assert result.applicable_rule == "default_deny"
 
 
@@ -781,6 +847,21 @@ class TestFolderSensitivityInheritance:
         user_id, user, folder1, folder2, doc = setup_folder_hierarchy
 
         identity = IdentityContext(user_id=user_id, tenant_id=tenant.id, tenant_slug=tenant.slug, tenant_name=tenant.name, email=user.email, full_name=None, roles=["member"], groups=[], clearance=1, membership_status="active", acl_version=1, permission_version=1, is_active=True)
+        evaluator = PolicyEvaluator(db)
+        result = await evaluator.evaluate_document_access(identity, doc, folder2)
+        assert result.allowed is False
+        assert result.applicable_rule == "clearance_insufficient"
+
+    async def test_document_inherits_strictest_ancestor_folder_sensitivity(self, db: AsyncSession, tenant: Tenant, setup_folder_hierarchy):
+        user_id, user, folder1, folder2, doc = setup_folder_hierarchy
+
+        # Make parent stricter (restricted=3) than child (internal=1) and doc (public=0)
+        folder1.sensitivity = 3
+        folder2.sensitivity = 1
+        doc.sensitivity = 0
+        await db.flush()
+
+        identity = IdentityContext(user_id=user_id, tenant_id=tenant.id, tenant_slug=tenant.slug, tenant_name=tenant.name, email=user.email, full_name=None, roles=["member"], groups=[], clearance=2, membership_status="active", acl_version=1, permission_version=1, is_active=True)
         evaluator = PolicyEvaluator(db)
         result = await evaluator.evaluate_document_access(identity, doc, folder2)
         assert result.allowed is False

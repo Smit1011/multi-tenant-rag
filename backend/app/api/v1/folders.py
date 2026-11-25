@@ -8,6 +8,7 @@ from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, get_db
+from app.api.v1.documents import _require_tenant_admin, _require_tenant_user
 from app.models.folder import Folder
 from app.models.tenant import TenantMember, MemberRole
 from app.schemas.folder import (
@@ -26,9 +27,8 @@ async def create_folder(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> FolderResponse:
-    """Create a new folder."""
-    tenant_id = UUID(current_user["tenant_id"])
-    user_id = UUID(current_user["sub"])
+    """Create a new folder (admin only)."""
+    tenant_id, user_id = _require_tenant_admin(current_user)
 
     # Verify parent folder if provided
     if request.parent_id:
@@ -46,23 +46,24 @@ async def create_folder(
     else:
         path = f"/{request.name}"
 
-    # Calculate effective sensitivity (strictest of parent and self)
+    # Calculate effective sensitivity (strictest of parent hierarchy and self)
     effective_sensitivity = request.sensitivity
     if request.parent_id:
-        parent = await db.get(Folder, request.parent_id)
-        if parent and parent.sensitivity > effective_sensitivity:
-            effective_sensitivity = parent.sensitivity
+        from app.services.policy import PolicyEvaluator
+        parent_sensitivity = await PolicyEvaluator(db).get_effective_folder_sensitivity(request.parent_id)
+        if parent_sensitivity > effective_sensitivity:
+            effective_sensitivity = parent_sensitivity
 
     folder = Folder(
-        tenant_id=UUID(current_user["tenant_id"]),
+        tenant_id=tenant_id,
         parent_id=request.parent_id,
         name=request.name,
         path=path,
         sensitivity=effective_sensitivity,
-        created_by=UUID(current_user["sub"]),
+        created_by=user_id,
     )
     db.add(folder)
-    await db.commit()
+    await db.flush()
     await db.refresh(folder)
 
     return FolderResponse(
@@ -88,7 +89,7 @@ async def list_folders(
     db: AsyncSession = Depends(get_db),
 ) -> FolderListResponse:
     """List folders in the current tenant."""
-    tenant_id = UUID(current_user["tenant_id"])
+    tenant_id, _ = _require_tenant_user(current_user)
 
     stmt = select(Folder).where(
         Folder.tenant_id == tenant_id,
@@ -144,7 +145,7 @@ async def get_folder(
     db: AsyncSession = Depends(get_db),
 ) -> FolderResponse:
     """Get folder details."""
-    tenant_id = UUID(current_user["tenant_id"])
+    tenant_id, _ = _require_tenant_user(current_user)
     folder = await db.get(Folder, folder_id)
 
     if not folder or folder.tenant_id != tenant_id or folder.deleted_at is not None:
@@ -174,8 +175,8 @@ async def update_folder(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> FolderResponse:
-    """Update a folder."""
-    tenant_id = UUID(current_user["tenant_id"])
+    """Update a folder (admin only)."""
+    tenant_id, _ = _require_tenant_admin(current_user)
     folder = await db.get(Folder, folder_id)
 
     if not folder or folder.tenant_id != tenant_id or folder.deleted_at is not None:
@@ -206,6 +207,12 @@ async def update_folder(
     if request.sensitivity is not None:
         folder.sensitivity = request.sensitivity
 
+    if folder.parent_id:
+        from app.services.policy import PolicyEvaluator
+        parent_sensitivity = await PolicyEvaluator(db).get_effective_folder_sensitivity(folder.parent_id)
+        if parent_sensitivity > folder.sensitivity:
+            folder.sensitivity = parent_sensitivity
+
     await db.flush()
     await db.refresh(folder)
 
@@ -229,8 +236,8 @@ async def delete_folder(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> None:
-    """Delete a folder (soft delete)."""
-    tenant_id = UUID(current_user["tenant_id"])
+    """Delete a folder (soft delete, admin only)."""
+    tenant_id, _ = _require_tenant_admin(current_user)
     folder = await db.get(Folder, folder_id)
 
     if not folder or folder.tenant_id != tenant_id or folder.deleted_at is not None:

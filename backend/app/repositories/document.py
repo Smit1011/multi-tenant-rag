@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from uuid import UUID
 
-from sqlalchemy import select, func
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.document import Document, DocumentACL, DocumentStatus
@@ -71,18 +71,53 @@ class DocumentRepository:
         folder_id: Optional[UUID] = None,
         sensitivity: Optional[int] = None,
     ) -> Document:
+        acl_relevant_change = False
         if title is not None:
             document.title = title
-        if folder_id is not None:
+        if folder_id is not None and folder_id != document.folder_id:
             document.folder_id = folder_id
-        if sensitivity is not None:
+            acl_relevant_change = True
+        if sensitivity is not None and sensitivity != document.sensitivity:
             document.sensitivity = sensitivity
+            acl_relevant_change = True
+        if acl_relevant_change:
+            document.acl_version = (document.acl_version or 1) + 1
+            from app.services.policy import invalidate_document_acl_cache
+            invalidate_document_acl_cache(document.tenant_id, document.id)
         await self.db.flush()
         return document
 
     async def delete(self, document: Document) -> Document:
+        # 1. Purge chunks and vector embeddings for this document
+        await self.db.execute(
+            delete(Chunk).where(
+                Chunk.document_id == document.id,
+                Chunk.tenant_id == document.tenant_id,
+            )
+        )
+        # 2. Purge document ACL entries
+        await self.db.execute(
+            delete(DocumentACL).where(
+                DocumentACL.document_id == document.id,
+                DocumentACL.tenant_id == document.tenant_id,
+            )
+        )
+        # 3. Cancel any queued/processing ingestion jobs
+        await self.db.execute(
+            update(IngestionJob)
+            .where(
+                IngestionJob.document_id == document.id,
+                IngestionJob.tenant_id == document.tenant_id,
+                IngestionJob.status.in_([JobStatus.queued.value, JobStatus.processing.value]),
+            )
+            .values(status=JobStatus.cancelled.value, lease_expires_at=None)
+        )
+        # 4. Soft-delete the document record for auditability
         document.status = DocumentStatus.deleted.value
-        document.deleted_at = datetime.now(datetime.now().astimezone().tzinfo)
+        document.deleted_at = datetime.now(timezone.utc)
+        document.acl_version = (document.acl_version or 1) + 1
+        from app.services.policy import invalidate_document_acl_cache
+        invalidate_document_acl_cache(document.tenant_id, document.id)
         await self.db.flush()
         return document
 
@@ -187,17 +222,24 @@ class IngestionJobRepository:
         worker_id: str,
         lease_seconds: int = 300,
     ) -> Optional[IngestionJob]:
-        from sqlalchemy import text
-        now = datetime.now(datetime.now().astimezone().tzinfo)
-        lease_expires = now.replace(microsecond=0)  # Simplified
-        lease_expires = now.__add__(__import__("datetime").timedelta(seconds=lease_seconds))
+        if tenant_id == UUID("00000000-0000-0000-0000-000000000000"):
+            raise ValueError("Cannot claim ingestion jobs with SYSTEM_TENANT_ID")
+
+        now = datetime.now(timezone.utc)
+        lease_expires = now + timedelta(seconds=lease_seconds)
 
         stmt = (
             select(IngestionJob)
             .where(
                 IngestionJob.tenant_id == tenant_id,
-                IngestionJob.status == JobStatus.queued.value,
-                IngestionJob.deleted_at.is_(None) if hasattr(IngestionJob, 'deleted_at') else True,
+                IngestionJob.attempts < IngestionJob.max_attempts,
+                or_(
+                    IngestionJob.status == JobStatus.queued.value,
+                    and_(
+                        IngestionJob.status == JobStatus.processing.value,
+                        IngestionJob.lease_expires_at < now,
+                    ),
+                ),
             )
             .order_by(IngestionJob.created_at.asc())
             .limit(1)
@@ -219,9 +261,9 @@ class IngestionJobRepository:
         error: Optional[str] = None,
     ) -> IngestionJob:
         job.status = status
-        if error:
-            job.last_error = error
-        if status in (JobStatus.completed.value, JobStatus.failed.value):
+        if error is not None:
+            job.last_error = error[:2000]
+        if status in (JobStatus.completed.value, JobStatus.failed.value, JobStatus.queued.value):
             job.lease_expires_at = None
         await self.db.flush()
         return job

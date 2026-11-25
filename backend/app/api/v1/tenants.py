@@ -39,7 +39,7 @@ async def get_current_tenant(
         "id": str(tenant.id),
         "name": tenant.name,
         "slug": tenant.slug,
-        "status": tenant.status,
+        "status": tenant.status.value if hasattr(tenant.status, "value") else str(tenant.status),
         "created_at": tenant.created_at.isoformat(),
     }
 

@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, 
 from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user, get_db, SYSTEM_TENANT_ID
+from app.api.deps import SYSTEM_TENANT_ID, get_current_user, get_db
 from app.schemas.document import (
     DocumentListResponse,
     DocumentReprocessRequest,
@@ -17,11 +17,42 @@ from app.schemas.document import (
 )
 from app.services.document import DocumentService
 from app.services.storage import StorageError
-from uuid import UUID
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
-SYSTEM_TENANT_ID = UUID("00000000-0000-0000-0000-000000000000")
+
+def _require_tenant_user(current_user: dict) -> tuple[UUID, UUID]:
+    """Ensure caller belongs to a real tenant and has an active membership."""
+    tenant_raw = current_user.get("tenant_id", "")
+    try:
+        tenant_id = UUID(str(tenant_raw))
+    except (ValueError, TypeError):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Superadmin or invalid tenant cannot access tenant documents directly",
+        )
+    if tenant_id == SYSTEM_TENANT_ID:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Superadmin cannot access tenant documents directly",
+        )
+    if current_user.get("membership_status") != "active":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Inactive tenant membership cannot access documents",
+        )
+    return tenant_id, UUID(current_user["sub"])
+
+
+def _require_tenant_admin(current_user: dict) -> tuple[UUID, UUID]:
+    """Ensure caller is an active tenant admin."""
+    tenant_id, user_id = _require_tenant_user(current_user)
+    if not any(r in ("admin", "owner") for r in current_user.get("roles", [])):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only tenant admins can modify documents",
+        )
+    return tenant_id, user_id
 
 
 @router.post("", response_model=DocumentResponse, status_code=status.HTTP_201_CREATED)
@@ -31,14 +62,7 @@ async def upload_document(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> DocumentResponse:
-    if UUID(current_user.get("tenant_id", "")) == SYSTEM_TENANT_ID:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Superadmin cannot upload documents directly",
-        )
-
-    tenant_id = UUID(current_user["tenant_id"])
-    owner_id = UUID(current_user["sub"])
+    tenant_id, owner_id = _require_tenant_admin(current_user)
 
     mime_type = file.content_type or ""
     file_content = await file.read()
@@ -104,14 +128,7 @@ async def list_documents(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> DocumentListResponse:
-    if current_user.get("tenant_id") == "system":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Superadmin cannot list documents directly",
-        )
-
-    tenant_id = UUID(current_user["tenant_id"])
-    user_id = UUID(current_user["sub"])
+    tenant_id, user_id = _require_tenant_user(current_user)
     service = DocumentService(db)
     documents, total = await service.list_documents(
         tenant_id=tenant_id,
@@ -152,14 +169,7 @@ async def get_document(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> DocumentResponse:
-    if current_user.get("tenant_id") == str(SYSTEM_TENANT_ID):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Superadmin cannot get documents directly",
-        )
-
-    tenant_id = UUID(current_user["tenant_id"])
-    user_id = UUID(current_user["sub"])
+    tenant_id, user_id = _require_tenant_user(current_user)
     service = DocumentService(db)
     document = await service.get_document(document_id, tenant_id, user_id=user_id)
     if not document:
@@ -192,14 +202,7 @@ async def get_document_status(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> DocumentStatusResponse:
-    if current_user.get("tenant_id") == "system":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Superadmin cannot get document status directly",
-        )
-
-    tenant_id = UUID(current_user["tenant_id"])
-    user_id = UUID(current_user["sub"])
+    tenant_id, user_id = _require_tenant_user(current_user)
     service = DocumentService(db)
     status_data = await service.get_status(document_id, tenant_id, user_id=user_id)
     if not status_data:
@@ -217,14 +220,7 @@ async def download_document(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    if current_user.get("tenant_id") == "system":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Superadmin cannot download documents directly",
-        )
-
-    tenant_id = UUID(current_user["tenant_id"])
-    user_id = UUID(current_user["sub"])
+    tenant_id, user_id = _require_tenant_user(current_user)
     service = DocumentService(db)
     result = await service.download_file(document_id, tenant_id, user_id=user_id)
     if not result:
@@ -248,14 +244,7 @@ async def update_document(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> DocumentResponse:
-    if current_user.get("tenant_id") == "system":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Superadmin cannot update documents directly",
-        )
-
-    tenant_id = UUID(current_user["tenant_id"])
-    user_id = UUID(current_user["sub"])
+    tenant_id, user_id = _require_tenant_admin(current_user)
     service = DocumentService(db)
     document = await service.update_document(
         document_id=document_id,
@@ -298,14 +287,7 @@ async def delete_document(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> None:
-    if current_user.get("tenant_id") == "system":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Superadmin cannot delete documents directly",
-        )
-
-    tenant_id = UUID(current_user["tenant_id"])
-    user_id = UUID(current_user["sub"])
+    tenant_id, user_id = _require_tenant_admin(current_user)
     service = DocumentService(db)
     deleted = await service.delete_document(document_id, tenant_id, user_id=user_id)
     if not deleted:
@@ -322,14 +304,7 @@ async def reprocess_document(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    if current_user.get("tenant_id") == "system":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Superadmin cannot reprocess documents directly",
-        )
-
-    tenant_id = UUID(current_user["tenant_id"])
-    user_id = UUID(current_user["sub"])
+    tenant_id, user_id = _require_tenant_admin(current_user)
     service = DocumentService(db)
     job = await service.reprocess_document(document_id, tenant_id, user_id=user_id)
     if not job:

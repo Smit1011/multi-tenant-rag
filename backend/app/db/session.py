@@ -86,14 +86,18 @@ async def check_db_connection() -> None:
     async with engine.connect() as connection:
         result = await connection.execute(
             text(
-                "SELECT current_user, rolbypassrls "
+                "SELECT current_user, rolbypassrls, rolsuper "
                 "FROM pg_roles "
                 "WHERE rolname = current_user"
             )
         )
         row = result.first()
         if row:
-            user, bypassrls = row[0], row[1]
+            user, bypassrls, is_super = row[0], row[1], row[2]
+            if is_super:
+                raise RuntimeError(
+                    f"Security violation: normal application database connection '{user}' has SUPERUSER privileges."
+                )
             if bypassrls:
                 raise RuntimeError(
                     f"Security violation: normal application database connection '{user}' has BYPASSRLS enabled. "

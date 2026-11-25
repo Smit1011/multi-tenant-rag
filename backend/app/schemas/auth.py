@@ -25,6 +25,7 @@ class RegisterTenantRequest(BaseModel):
 
 class SwitchTenantRequest(BaseModel):
     tenant_slug: str
+    refresh_token: Optional[str] = None
 
 
 class TokenResponse(BaseModel):
@@ -36,6 +37,12 @@ class TokenResponse(BaseModel):
 
 class RefreshRequest(BaseModel):
     refresh_token: str
+
+
+class LogoutRequest(BaseModel):
+    refresh_token: Optional[str] = None
+    all_devices: bool = False
+
 
 
 class InviteCreateRequest(BaseModel):

@@ -8,8 +8,10 @@ from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, get_db
+from app.api.v1.documents import _require_tenant_admin
 from app.models.document import Document, DocumentACL, ACLPrincipalType, ACLPermission
-from app.models.tenant import TenantMember, MemberRole
+from app.models.tenant import MemberStatus, TenantMember
+from app.services.audit import log_audit_event
 from app.schemas.document_acl import (
     DocumentACLCreateRequest,
     DocumentACLUpdateRequest,
@@ -29,18 +31,11 @@ async def list_document_acl(
     db: AsyncSession = Depends(get_db),
 ) -> DocumentACLListResponse:
     """List ACL entries for a document (admin only)."""
-    if current_user["roles"][0] not in ("owner", "admin"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only owners and admins can view document ACL",
-        )
-
-    tenant_id = UUID(current_user["tenant_id"])
+    tenant_id, _ = _require_tenant_admin(current_user)
 
     # Verify document exists and belongs to tenant
-    from app.models.document import Document
     doc = await db.get(Document, document_id)
-    if not doc or doc.tenant_id != UUID(current_user["tenant_id"]) or doc.deleted_at is not None:
+    if not doc or doc.tenant_id != tenant_id or doc.deleted_at is not None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Document not found",
@@ -87,18 +82,11 @@ async def upsert_document_acl(
     db: AsyncSession = Depends(get_db),
 ) -> DocumentACLResponse:
     """Create or update an ACL entry for a document (admin only)."""
-    if current_user["roles"][0] not in ("owner", "admin"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only owners and admins can manage document ACL",
-        )
-
-    tenant_id = UUID(current_user["tenant_id"])
+    tenant_id, actor_id = _require_tenant_admin(current_user)
 
     # Verify document exists and belongs to tenant
-    from app.models.document import Document
     doc = await db.get(Document, document_id)
-    if not doc or doc.tenant_id != UUID(current_user["tenant_id"]) or doc.deleted_at is not None:
+    if not doc or doc.tenant_id != tenant_id or doc.deleted_at is not None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Document not found",
@@ -108,24 +96,24 @@ async def upsert_document_acl(
     if request.principal_type == "user":
         from app.models.user import User
         user = await db.get(User, request.principal_id)
-        if not user:
+        if not user or user.deleted_at is not None or not user.is_active:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="User not found",
             )
-        # Check user is in tenant
-        from app.models.tenant import TenantMember
+        # Check user is an active member of this tenant
         member = await db.execute(
             select(TenantMember).where(
                 TenantMember.user_id == request.principal_id,
                 TenantMember.tenant_id == tenant_id,
+                TenantMember.status == MemberStatus.active,
                 TenantMember.deleted_at.is_(None),
             )
         )
         if not member.scalar_one_or_none():
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="User is not a member of this tenant",
+                detail="User is not an active member of this tenant",
             )
     elif request.principal_type == "group":
         from app.models.group import Group
@@ -136,8 +124,8 @@ async def upsert_document_acl(
                 detail="Group not found",
             )
     elif request.principal_type == "role":
-        # Role is just a string, validate it's a valid role
-        if request.principal_id not in ["owner", "admin", "member"]:
+        from app.services.policy import ROLE_PRINCIPAL_IDS
+        if request.principal_id not in ROLE_PRINCIPAL_IDS.values():
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invalid role",
@@ -177,6 +165,26 @@ async def upsert_document_acl(
         await db.flush()
         await db.refresh(acl)
 
+    # Bump document acl_version and invalidate ACL cache
+    from app.services.policy import invalidate_document_acl_cache
+    doc.acl_version = (doc.acl_version or 1) + 1
+    await log_audit_event(
+        db=db,
+        tenant_id=tenant_id,
+        event_type="document.acl_updated",
+        resource_type="document",
+        resource_id=document_id,
+        actor_id=actor_id,
+        details={
+            "principal_type": request.principal_type,
+            "principal_id": str(request.principal_id),
+            "permission": request.permission,
+            "acl_version": doc.acl_version,
+        },
+    )
+    await db.flush()
+    invalidate_document_acl_cache(tenant_id, document_id)
+
     return DocumentACLResponse(
         id=acl.id,
         document_id=acl.document_id,
@@ -197,19 +205,27 @@ async def delete_document_acl(
     db: AsyncSession = Depends(get_db),
 ) -> None:
     """Delete an ACL entry for a document (admin only)."""
-    if current_user["roles"][0] not in ("owner", "admin"):
+    tenant_id, actor_id = _require_tenant_admin(current_user)
+
+    try:
+        parsed_principal_type = ACLPrincipalType(principal_type)
+    except ValueError:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only owners and admins can delete document ACL",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid principal type",
         )
 
-    tenant_id = UUID(current_user["tenant_id"])
+    doc = await db.get(Document, document_id)
+    if not doc or doc.tenant_id != tenant_id or doc.deleted_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found",
+        )
 
-    from app.models.document import DocumentACL, ACLPrincipalType
     stmt = select(DocumentACL).where(
         DocumentACL.document_id == document_id,
         DocumentACL.tenant_id == tenant_id,
-        DocumentACL.principal_type == ACLPrincipalType(principal_type),
+        DocumentACL.principal_type == parsed_principal_type,
         DocumentACL.principal_id == principal_id,
     )
     result = await db.execute(stmt)
@@ -222,4 +238,22 @@ async def delete_document_acl(
         )
 
     await db.delete(acl)
+
+    # Bump document acl_version and invalidate ACL cache
+    from app.services.policy import invalidate_document_acl_cache
+    doc.acl_version = (doc.acl_version or 1) + 1
+    await log_audit_event(
+        db=db,
+        tenant_id=tenant_id,
+        event_type="document.acl_deleted",
+        resource_type="document",
+        resource_id=document_id,
+        actor_id=actor_id,
+        details={
+            "principal_type": principal_type,
+            "principal_id": str(principal_id),
+            "acl_version": doc.acl_version,
+        },
+    )
     await db.flush()
+    invalidate_document_acl_cache(tenant_id, document_id)

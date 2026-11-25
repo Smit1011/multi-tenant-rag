@@ -16,7 +16,7 @@ from app.models.folder import Folder
 from app.models.job import IngestionJob
 from app.repositories.document import DocumentRepository, IngestionJobRepository
 from app.services.storage import storage_service
-from app.services.policy import evaluate_document_access
+from app.services.policy import PolicyEvaluator, evaluate_document_access
 from app.services.identity import IdentityContext
 
 settings = get_settings()
@@ -63,7 +63,10 @@ class DocumentService:
         size_bytes: int,
         folder_id: Optional[UUID] = None,
     ) -> tuple[Document, IngestionJob]:
-        await self.validate_folder(folder_id, tenant_id)
+        folder = await self.validate_folder(folder_id, tenant_id)
+        effective_sensitivity = 0
+        if folder is not None:
+            effective_sensitivity = await PolicyEvaluator(self.db).get_effective_folder_sensitivity(folder.id)
 
         storage_path, total_size, sha256 = storage_service.save_file(
             tenant_id, UUID("00000000-0000-0000-0000-000000000000"), file_obj, filename, mime_type
@@ -83,7 +86,7 @@ class DocumentService:
             size_bytes=total_size,
             sha256=sha256,
             storage_path=str(storage_path),
-            sensitivity=0,
+            sensitivity=effective_sensitivity,
             folder_id=folder_id,
         )
 
@@ -99,7 +102,7 @@ class DocumentService:
             payload={
                 "storage_path": str(storage_path),
                 "mime_type": mime_type,
-                "sensitivity": 0,
+                "sensitivity": effective_sensitivity,
                 "acl_source": {"allowed_roles": [], "allowed_groups": [], "allowed_users": [], "denied_users": []},
             },
             idempotency_key=idempotency_key,
@@ -202,7 +205,15 @@ class DocumentService:
             if not authorized:
                 return None
 
-        return await self.doc_repo.update(document, title, folder_id, sensitivity)
+        target_folder_id = folder_id if folder_id is not None else document.folder_id
+        effective_sensitivity = sensitivity
+        if target_folder_id is not None:
+            folder_sens = await PolicyEvaluator(self.db).get_effective_folder_sensitivity(target_folder_id)
+            base_sens = sensitivity if sensitivity is not None else document.sensitivity
+            if folder_sens > base_sens:
+                effective_sensitivity = folder_sens
+
+        return await self.doc_repo.update(document, title, folder_id, effective_sensitivity)
 
     async def delete_document(
         self,
@@ -210,7 +221,7 @@ class DocumentService:
         tenant_id: UUID,
         user_id: Optional[UUID] = None,
     ) -> bool:
-        document = await self.doc_repo.get_by_id_tenant(document_id, tenant_id, include_deleted=True)
+        document = await self.doc_repo.get_by_id_tenant(document_id, tenant_id, include_deleted=False)
         if not document:
             return False
 
@@ -224,6 +235,16 @@ class DocumentService:
 
         await self.doc_repo.delete(document)
         storage_service.delete_file(tenant_id, document_id)
+        from app.services.audit import log_audit_event
+        await log_audit_event(
+            db=self.db,
+            tenant_id=tenant_id,
+            event_type="document.deleted",
+            resource_type="document",
+            resource_id=document_id,
+            actor_id=user_id,
+            details={"filename": document.filename},
+        )
         return True
 
     async def get_status(
@@ -301,6 +322,15 @@ class DocumentService:
             if not authorized:
                 return None
 
+        from app.services.policy import build_document_acl_metadata
+        effective_sensitivity, live_acl = await build_document_acl_metadata(self.db, document)
+        serialized_acl = {
+            "allowed_roles": live_acl["allowed_roles"],
+            "allowed_groups": [str(g) for g in live_acl["allowed_groups"]],
+            "allowed_users": [str(u) for u in live_acl["allowed_users"]],
+            "denied_users": [str(u) for u in live_acl["denied_users"]],
+        }
+
         document.status = DocumentStatus.pending.value
         await self.db.flush()
 
@@ -311,8 +341,8 @@ class DocumentService:
             payload={
                 "storage_path": document.storage_path,
                 "mime_type": document.mime_type,
-                "sensitivity": document.sensitivity,
-                "acl_source": {"allowed_roles": [], "allowed_groups": [], "allowed_users": [], "denied_users": []},
+                "sensitivity": effective_sensitivity,
+                "acl_source": serialized_acl,
             },
             idempotency_key=idempotency_key,
         )

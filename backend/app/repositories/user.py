@@ -80,11 +80,20 @@ class RefreshTokenRepository:
         await self.db.flush()
         return token
 
-    async def get_by_hash(self, token_hash: str) -> Optional[RefreshToken]:
+    async def get_by_hash(self, token_hash: str, for_update: bool = False) -> Optional[RefreshToken]:
         stmt = select(RefreshToken).where(
             RefreshToken.token_hash == token_hash,
             RefreshToken.revoked_at.is_(None),
         )
+        if for_update:
+            stmt = stmt.with_for_update()
+        result = await self.db.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def get_by_hash_any_status(self, token_hash: str, for_update: bool = False) -> Optional[RefreshToken]:
+        stmt = select(RefreshToken).where(RefreshToken.token_hash == token_hash)
+        if for_update:
+            stmt = stmt.with_for_update()
         result = await self.db.execute(stmt)
         return result.scalar_one_or_none()
 
@@ -95,6 +104,7 @@ class RefreshTokenRepository:
                 RefreshToken.family_id == family_id,
                 RefreshToken.revoked_at.is_(None),
             )
+            .with_for_update()
         )
         result = await self.db.execute(stmt)
         tokens = result.scalars().all()
@@ -102,6 +112,59 @@ class RefreshTokenRepository:
             token.revoked_at = func.now()
         await self.db.flush()
         return len(tokens)
+
+    async def revoke_user_tokens(self, user_id: UUID) -> int:
+        from app.db.session import platform_session_factory
+        from app.services.identity import get_user_tenants
+        from app.db.session import set_tenant_context
+
+        # If platform session factory is available, use it to revoke across all tenants without RLS block
+        if platform_session_factory is not None:
+            async with platform_session_factory() as session:
+                stmt = (
+                    select(RefreshToken)
+                    .where(
+                        RefreshToken.user_id == user_id,
+                        RefreshToken.revoked_at.is_(None),
+                    )
+                    .with_for_update()
+                )
+                result = await session.execute(stmt)
+                tokens = result.scalars().all()
+                for token in tokens:
+                    token.revoked_at = func.now()
+                await session.commit()
+                return len(tokens)
+
+        # Fallback for standard session: iterate user's tenants and revoke within each tenant context
+        memberships = await get_user_tenants(self.db, user_id)
+        tenant_ids = {UUID(m["tenant_id"]) for m in memberships}
+        # Also include system tenant in case user has system sessions
+        from app.api.v1.auth import SYSTEM_TENANT_ID
+        tenant_ids.add(SYSTEM_TENANT_ID)
+
+        total_revoked = 0
+        for t_id in tenant_ids:
+            try:
+                await set_tenant_context(self.db, t_id)
+                stmt = (
+                    select(RefreshToken)
+                    .where(
+                        RefreshToken.user_id == user_id,
+                        RefreshToken.revoked_at.is_(None),
+                    )
+                    .with_for_update()
+                )
+                result = await self.db.execute(stmt)
+                tokens = result.scalars().all()
+                for token in tokens:
+                    token.revoked_at = func.now()
+                total_revoked += len(tokens)
+            except Exception:
+                pass
+
+        await self.db.flush()
+        return total_revoked
 
     async def get_revoked_by_family(self, family_id: UUID) -> Optional[RefreshToken]:
         stmt = (

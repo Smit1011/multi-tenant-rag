@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
-from uuid import UUID
+from uuid import NAMESPACE_DNS, UUID, uuid5
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,6 +23,80 @@ class SensitivityLevel(int, Enum):
     restricted = 3
 
 
+ROLE_PRINCIPAL_IDS: dict[str, UUID] = {
+    role_name: uuid5(NAMESPACE_DNS, f"role:{role_name}")
+    for role_name in ("admin", "member", "owner")
+}
+
+
+def role_to_principal_id(role_name: str) -> UUID:
+    """Return deterministic UUID for a tenant role name."""
+    return ROLE_PRINCIPAL_IDS.get(role_name) or uuid5(NAMESPACE_DNS, f"role:{role_name}")
+
+
+_UUID_TO_ROLE_NAME: dict[UUID, str] = {v: k for k, v in ROLE_PRINCIPAL_IDS.items()}
+
+
+async def build_document_acl_metadata(
+    db: AsyncSession,
+    document: Document,
+) -> tuple[int, dict[str, list]]:
+    """Compute effective sensitivity and denormalized ACL arrays from live Document, Folder, and DocumentACL."""
+    evaluator = PolicyEvaluator(db)
+    effective_sensitivity = document.sensitivity or 0
+    if getattr(document, "folder_id", None) is not None:
+        folder_sens = await evaluator.get_effective_folder_sensitivity(document.folder_id)
+        if folder_sens > effective_sensitivity:
+            effective_sensitivity = folder_sens
+
+    stmt = select(DocumentACL).where(
+        DocumentACL.document_id == document.id,
+        DocumentACL.tenant_id == document.tenant_id,
+    )
+    result = await db.execute(stmt)
+    entries = list(result.scalars().all())
+
+    allowed_roles: list[str] = []
+    allowed_groups: list[UUID] = []
+    allowed_users: list[UUID] = []
+    denied_users: list[UUID] = []
+
+    for entry in entries:
+        if entry.permission == ACLPermission.deny:
+            if entry.principal_type == ACLPrincipalType.user and entry.principal_id not in denied_users:
+                denied_users.append(entry.principal_id)
+        elif entry.permission == ACLPermission.allow:
+            if entry.principal_type == ACLPrincipalType.user and entry.principal_id not in allowed_users:
+                allowed_users.append(entry.principal_id)
+            elif entry.principal_type == ACLPrincipalType.group and entry.principal_id not in allowed_groups:
+                allowed_groups.append(entry.principal_id)
+            elif entry.principal_type == ACLPrincipalType.role:
+                role_str = _UUID_TO_ROLE_NAME.get(entry.principal_id, str(entry.principal_id))
+                if role_str not in allowed_roles:
+                    allowed_roles.append(role_str)
+
+    return effective_sensitivity, {
+        "allowed_roles": allowed_roles,
+        "allowed_groups": allowed_groups,
+        "allowed_users": allowed_users,
+        "denied_users": denied_users,
+    }
+
+
+# In-memory ACL cache keyed by (tenant_id, document_id) -> list[DocumentACL]
+_DOCUMENT_ACL_CACHE: dict[tuple[UUID, UUID], list[DocumentACL]] = {}
+
+
+def invalidate_document_acl_cache(tenant_id: UUID, document_id: Optional[UUID] = None) -> None:
+    """Invalidate cached ACL entries for a document or an entire tenant."""
+    if document_id is not None:
+        _DOCUMENT_ACL_CACHE.pop((tenant_id, document_id), None)
+    else:
+        keys_to_remove = [k for k in _DOCUMENT_ACL_CACHE if k[0] == tenant_id]
+        for k in keys_to_remove:
+            _DOCUMENT_ACL_CACHE.pop(k, None)
+
+
 @dataclass(slots=True)
 class PolicyResult:
     allowed: bool
@@ -39,10 +113,20 @@ class PolicyEvaluator:
 
     async def evaluate_document_access(
         self,
-        identity: IdentityContext,
+        identity: Optional[IdentityContext],
         document: Document,
         folder: Optional[Folder] = None,
     ) -> PolicyResult:
+        if identity is None:
+            return PolicyResult(
+                allowed=False,
+                reason="Unauthenticated or missing identity (default deny)",
+                rule="default_deny",
+                sensitivity_ok=False,
+                tenant_ok=False,
+                applicable_rule="default_deny",
+            )
+
         if document.tenant_id != identity.tenant_id:
             return PolicyResult(
                 allowed=False,
@@ -53,6 +137,9 @@ class PolicyEvaluator:
                 applicable_rule="tenant_mismatch",
             )
 
+        if folder is None and getattr(document, "folder_id", None) is not None:
+            folder = await self.db.get(Folder, document.folder_id)
+
         if folder and folder.tenant_id != identity.tenant_id:
             return PolicyResult(
                 allowed=False,
@@ -61,6 +148,16 @@ class PolicyEvaluator:
                 sensitivity_ok=False,
                 tenant_ok=False,
                 applicable_rule="tenant_mismatch",
+            )
+
+        if not identity.is_active:
+            return PolicyResult(
+                allowed=False,
+                reason="User account is not active",
+                rule="membership_check",
+                sensitivity_ok=False,
+                tenant_ok=True,
+                applicable_rule="user_inactive",
             )
 
         if identity.membership_status != "active":
@@ -74,10 +171,17 @@ class PolicyEvaluator:
             )
 
         effective_sensitivity = document.sensitivity
-        if folder and folder.sensitivity > effective_sensitivity:
-            effective_sensitivity = folder.sensitivity
+        if folder:
+            folder_sensitivity = folder.sensitivity
+            if getattr(folder, "parent_id", None) is not None:
+                ancestor_sensitivity = await self.get_effective_folder_sensitivity(folder.id)
+                if ancestor_sensitivity > folder_sensitivity:
+                    folder_sensitivity = ancestor_sensitivity
+            if folder_sensitivity > effective_sensitivity:
+                effective_sensitivity = folder_sensitivity
 
-        if identity.clearance < effective_sensitivity:
+        user_clearance = identity.clearance if identity.clearance is not None else -1
+        if user_clearance < effective_sensitivity:
             return PolicyResult(
                 allowed=False,
                 reason=f"Insufficient clearance: required {effective_sensitivity}, have {identity.clearance}",
@@ -87,19 +191,25 @@ class PolicyEvaluator:
                 applicable_rule="clearance_insufficient",
             )
 
-        if identity.roles and "owner" in identity.roles:
-            return PolicyResult(
-                allowed=True,
-                reason="Owner role grants access",
-                rule="role_owner",
-                sensitivity_ok=True,
-                tenant_ok=True,
-                applicable_rule="role_owner_allow",
-            )
-
+        # Evaluate explicit ACL rules first so deny-overrides-allow is strictly enforced
         acl_result = await self._evaluate_acl(identity, document.id, effective_sensitivity)
         if acl_result is not None:
+            # If an explicit deny matched, it overrides all roles including owner
+            if not acl_result.allowed:
+                return acl_result
+            # If an explicit allow matched, return it
             return acl_result
+
+        # In the absence of an explicit ACL deny, tenant admin/owner role grants default access
+        if identity.roles and any(r in ("admin", "owner") for r in identity.roles):
+            return PolicyResult(
+                allowed=True,
+                reason="Admin role grants access",
+                rule="role_admin",
+                sensitivity_ok=True,
+                tenant_ok=True,
+                applicable_rule="role_admin_allow",
+            )
 
         return PolicyResult(
             allowed=False,
@@ -112,9 +222,19 @@ class PolicyEvaluator:
 
     async def evaluate_chunk_access(
         self,
-        identity: IdentityContext,
+        identity: Optional[IdentityContext],
         chunk: Chunk,
     ) -> PolicyResult:
+        if identity is None:
+            return PolicyResult(
+                allowed=False,
+                reason="Unauthenticated or missing identity (default deny)",
+                rule="default_deny",
+                sensitivity_ok=False,
+                tenant_ok=False,
+                applicable_rule="default_deny",
+            )
+
         if chunk.tenant_id != identity.tenant_id:
             return PolicyResult(
                 allowed=False,
@@ -125,7 +245,28 @@ class PolicyEvaluator:
                 applicable_rule="tenant_mismatch",
             )
 
-        if identity.clearance < chunk.sensitivity:
+        if not identity.is_active:
+            return PolicyResult(
+                allowed=False,
+                reason="User account is not active",
+                rule="membership_check",
+                sensitivity_ok=False,
+                tenant_ok=True,
+                applicable_rule="user_inactive",
+            )
+
+        if identity.membership_status != "active":
+            return PolicyResult(
+                allowed=False,
+                reason="User membership is not active",
+                rule="membership_check",
+                sensitivity_ok=False,
+                tenant_ok=True,
+                applicable_rule="membership_inactive",
+            )
+
+        user_clearance = identity.clearance if identity.clearance is not None else -1
+        if user_clearance < chunk.sensitivity:
             return PolicyResult(
                 allowed=False,
                 reason=f"Insufficient clearance for chunk: required {chunk.sensitivity}, have {identity.clearance}",
@@ -235,7 +376,19 @@ class PolicyEvaluator:
             return acl.principal_id == identity.user_id
 
         if acl.principal_type == ACLPrincipalType.role:
-            return acl.principal_id in [UUID(r) if isinstance(r, str) and len(r) == 36 else r for r in identity.roles if isinstance(r, str) and len(r) == 36]
+            if not identity.roles:
+                return False
+            matched_role_ids: set[UUID] = set()
+            for r in identity.roles:
+                if not isinstance(r, str):
+                    continue
+                if r in ROLE_PRINCIPAL_IDS:
+                    matched_role_ids.add(ROLE_PRINCIPAL_IDS[r])
+                try:
+                    matched_role_ids.add(UUID(r))
+                except ValueError:
+                    continue
+            return acl.principal_id in matched_role_ids
 
         if acl.principal_type == ACLPrincipalType.group:
             user_groups = await self._get_user_group_ids(identity.user_id, identity.tenant_id)
@@ -244,9 +397,15 @@ class PolicyEvaluator:
         return False
 
     async def _get_user_group_ids(self, user_id: UUID, tenant_id: UUID) -> list[UUID]:
-        stmt = select(GroupMember.group_id).where(
-            GroupMember.user_id == user_id,
-            GroupMember.tenant_id == tenant_id,
+        stmt = (
+            select(GroupMember.group_id)
+            .join(Group, Group.id == GroupMember.group_id)
+            .where(
+                GroupMember.user_id == user_id,
+                GroupMember.tenant_id == tenant_id,
+                Group.tenant_id == tenant_id,
+                Group.deleted_at.is_(None),
+            )
         )
         result = await self.db.execute(stmt)
         return [row[0] for row in result.all()]
@@ -258,7 +417,9 @@ class PolicyEvaluator:
 
         max_sensitivity = folder.sensitivity
         current = folder
-        while current.parent_id:
+        visited: set[UUID] = {folder.id}
+        while current.parent_id and current.parent_id not in visited:
+            visited.add(current.parent_id)
             parent = await self.db.get(Folder, current.parent_id)
             if not parent or parent.tenant_id != folder.tenant_id:
                 break
@@ -271,7 +432,7 @@ class PolicyEvaluator:
 
 async def evaluate_document_access(
     db: AsyncSession,
-    identity: IdentityContext,
+    identity: Optional[IdentityContext],
     document: Document,
     folder: Optional[Folder] = None,
 ) -> PolicyResult:
@@ -281,7 +442,7 @@ async def evaluate_document_access(
 
 async def evaluate_chunk_access(
     db: AsyncSession,
-    identity: IdentityContext,
+    identity: Optional[IdentityContext],
     chunk: Chunk,
 ) -> PolicyResult:
     evaluator = PolicyEvaluator(db)

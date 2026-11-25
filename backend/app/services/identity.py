@@ -96,7 +96,15 @@ async def resolve_identity(
 
 
 async def get_user_tenants(db: AsyncSession, user_id: UUID) -> list[dict]:
-    """Get all active tenant memberships for a user."""
+    """Get all active tenant memberships for a user.
+
+    Because tenant_members and tenants have FORCE ROW LEVEL SECURITY
+    scoped to a single tenant_id, cross-tenant membership queries require
+    the platform session (which uses the BYPASSRLS rag_platform role)
+    to discover a user's memberships across different tenants.
+    """
+    from app.db.session import platform_session_factory
+
     stmt = (
         select(TenantMember, Tenant)
         .join(Tenant, Tenant.id == TenantMember.tenant_id)
@@ -104,20 +112,32 @@ async def get_user_tenants(db: AsyncSession, user_id: UUID) -> list[dict]:
             TenantMember.user_id == user_id,
             TenantMember.deleted_at.is_(None),
             TenantMember.status == MemberStatus.active,
-            Tenant.status == "active",
+            Tenant.status == TenantStatus.active,
             Tenant.deleted_at.is_(None),
         )
     )
-    result = await db.execute(stmt)
-    return [
-        {
-            "tenant_id": str(member.tenant_id),
-            "tenant_name": tenant.name,
-            "tenant_slug": tenant.slug,
-            "role": str(member.role),
-            "clearance": member.clearance,
-            "status": str(member.status),
-            "joined_at": member.joined_at,
-        }
-        for member, tenant in result.all()
-    ]
+
+    if platform_session_factory is not None:
+        async with platform_session_factory() as session:
+            result = await session.execute(stmt)
+            rows = result.all()
+    else:
+        result = await db.execute(stmt)
+        rows = result.all()
+
+    memberships = []
+    for member, tenant in rows:
+        role_value = member.role.value if hasattr(member.role, "value") else str(member.role)
+        status_value = member.status.value if hasattr(member.status, "value") else str(member.status)
+        memberships.append(
+            {
+                "tenant_id": str(member.tenant_id),
+                "tenant_name": tenant.name,
+                "tenant_slug": tenant.slug,
+                "role": role_value,
+                "clearance": member.clearance,
+                "status": status_value,
+                "joined_at": member.joined_at,
+            }
+        )
+    return memberships

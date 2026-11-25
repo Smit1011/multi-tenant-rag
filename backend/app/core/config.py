@@ -31,7 +31,7 @@ class Settings(BaseSettings):
 
     jwt_secret_key: str = "dev-only-insecure-secret-change-me"
     jwt_algorithm: str = "HS256"
-    access_token_expire_minutes: int = 30
+    access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 7
 
     cors_origins: str = "http://localhost:8501"
@@ -66,6 +66,35 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.app_env.lower() == "production"
+
+    def validate_production_settings(self) -> None:
+        """Validate critical security settings in production."""
+        if not self.is_production:
+            return
+
+        errors: list[str] = []
+
+        if self.debug:
+            errors.append("DEBUG must be False in production.")
+
+        insecure_secrets = {
+            "dev-only-insecure-secret-change-me",
+            "replace_with_a_secure_random_secret",
+            "change_me",
+            "secret",
+        }
+        if not self.jwt_secret_key or self.jwt_secret_key in insecure_secrets or len(self.jwt_secret_key) < 32:
+            errors.append("JWT_SECRET_KEY must be a strong secret of at least 32 characters in production.")
+
+        if "*" in self.cors_origin_list:
+            errors.append("Wildcard '*' CORS origin is forbidden in production.")
+
+        if not self.database_platform_url:
+            errors.append("DATABASE_PLATFORM_URL must be configured in production.")
+
+        if errors:
+            raise ValueError("Production configuration validation failed:\n- " + "\n- ".join(errors))
+
 
 
 @lru_cache
