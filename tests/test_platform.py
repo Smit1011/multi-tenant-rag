@@ -30,12 +30,12 @@ class TestPlatformEndpoints:
 
     @pytest.fixture
     async def tenant_admin_token(
-        self, client: httpx.AsyncClient, tenant_admin_user: tuple
+        self, client: httpx.AsyncClient, tenant: Tenant, tenant_admin_user: tuple
     ) -> str:
         user, _ = tenant_admin_user
         response = await client.post(
             "/auth/login",
-            json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": "test-tenant"},
+            json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": tenant.slug},
         )
         return response.json()["access_token"]
 
@@ -138,7 +138,7 @@ class TestPlatformEndpoints:
         assert len(data["invites"]) <= 10
 
     async def test_list_tenants(
-        self, client: httpx.AsyncClient, superadmin_token: str, tenant: UUID
+        self, client: httpx.AsyncClient, superadmin_token: str, platform_tenant: Tenant
     ) -> None:
         response = await client.get(
             "/platform/tenants",
@@ -163,15 +163,15 @@ class TestPlatformEndpoints:
             assert t["status"] == "active"
 
     async def test_get_tenant_details(
-        self, client: httpx.AsyncClient, superadmin_token: str, tenant: Tenant
+        self, client: httpx.AsyncClient, superadmin_token: str, platform_tenant: Tenant
     ) -> None:
         response = await client.get(
-            f"/platform/tenants/{tenant.id}",
+            f"/platform/tenants/{platform_tenant.id}",
             headers={"Authorization": f"Bearer {superadmin_token}"},
         )
         assert response.status_code == 200
         data = response.json()
-        assert data["id"] == str(tenant.id)
+        assert data["id"] == str(platform_tenant.id)
         assert "user_count" in data
         assert "document_count" in data
 
@@ -185,11 +185,11 @@ class TestPlatformEndpoints:
         assert response.status_code == 404
 
     async def test_update_tenant_status(
-        self, client: httpx.AsyncClient, superadmin_token: str, tenant: Tenant
+        self, client: httpx.AsyncClient, superadmin_token: str, platform_tenant: Tenant
     ) -> None:
         # Suspend tenant
         response = await client.patch(
-            f"/platform/tenants/{tenant.id}",
+            f"/platform/tenants/{platform_tenant.id}",
             json={"status": "suspended"},
             headers={"Authorization": f"Bearer {superadmin_token}"},
         )
@@ -199,7 +199,7 @@ class TestPlatformEndpoints:
 
         # Reactivate
         response = await client.patch(
-            f"/platform/tenants/{tenant.id}",
+            f"/platform/tenants/{platform_tenant.id}",
             json={"status": "active"},
             headers={"Authorization": f"Bearer {superadmin_token}"},
         )
@@ -207,26 +207,26 @@ class TestPlatformEndpoints:
         assert response.json()["status"] == "active"
 
     async def test_update_tenant_invalid_status(
-        self, client: httpx.AsyncClient, superadmin_token: str, tenant: Tenant
+        self, client: httpx.AsyncClient, superadmin_token: str, platform_tenant: Tenant
     ) -> None:
         response = await client.patch(
-            f"/platform/tenants/{tenant.id}",
+            f"/platform/tenants/{platform_tenant.id}",
             json={"status": "invalid"},
             headers={"Authorization": f"Bearer {superadmin_token}"},
         )
         assert response.status_code == 422
 
     async def test_soft_delete_tenant(
-        self, client: httpx.AsyncClient, superadmin_token: str, tenant2: Tenant
+        self, client: httpx.AsyncClient, superadmin_token: str, platform_tenant2: Tenant
     ) -> None:
         response = await client.delete(
-            f"/platform/tenants/{tenant2.id}?force=false",
+            f"/platform/tenants/{platform_tenant2.id}?force=false",
             headers={"Authorization": f"Bearer {superadmin_token}"},
         )
         assert response.status_code == 204
 
     async def test_hard_delete_tenant(
-        self, client: httpx.AsyncClient, superadmin_token: str, tenant2: Tenant
+        self, client: httpx.AsyncClient, superadmin_token: str, platform_tenant2: Tenant
     ) -> None:
         # First create a new tenant to delete
         from app.models.tenant import Tenant
@@ -234,7 +234,7 @@ class TestPlatformEndpoints:
         
         # We need to create a tenant first
         response = await client.delete(
-            f"/platform/tenants/{tenant2.id}?force=true",
+            f"/platform/tenants/{platform_tenant2.id}?force=true",
             headers={"Authorization": f"Bearer {superadmin_token}"},
         )
         # May be 204 or 404 if already deleted

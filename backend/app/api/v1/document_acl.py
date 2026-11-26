@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from typing import Optional
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select, func
@@ -171,11 +171,12 @@ async def upsert_document_acl(
     await log_audit_event(
         db=db,
         tenant_id=tenant_id,
+        user_id=actor_id,
         event_type="document.acl_updated",
-        resource_type="document",
-        resource_id=document_id,
-        actor_id=actor_id,
-        details={
+        request_id=uuid4(),
+        ip=None,
+        metadata={
+            "document_id": str(document_id),
             "principal_type": request.principal_type,
             "principal_id": str(request.principal_id),
             "permission": request.permission,
@@ -245,11 +246,12 @@ async def delete_document_acl(
     await log_audit_event(
         db=db,
         tenant_id=tenant_id,
+        user_id=actor_id,
         event_type="document.acl_deleted",
-        resource_type="document",
-        resource_id=document_id,
-        actor_id=actor_id,
-        details={
+        request_id=uuid4(),
+        ip=None,
+        metadata={
+            "document_id": str(document_id),
             "principal_type": principal_type,
             "principal_id": str(principal_id),
             "acl_version": doc.acl_version,

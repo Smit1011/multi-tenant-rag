@@ -32,6 +32,12 @@ class InviteType(str, PyEnum):
     tenant_admin = "tenant_admin"
 
 
+class InviteEmailStatus(str, PyEnum):
+    pending = "pending"
+    sent = "sent"
+    failed = "failed"
+
+
 class Invite(Base):
     __tablename__ = "invites"
 
@@ -77,6 +83,12 @@ class Invite(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+    email_status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=InviteEmailStatus.pending.value, server_default="pending"
+    )
+    email_attempts: Mapped[int] = mapped_column(nullable=False, default=0, server_default="0")
+    email_last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    email_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
         Index("ix_invites_tenant_status_expires", "tenant_id", "status", "expires_at"),

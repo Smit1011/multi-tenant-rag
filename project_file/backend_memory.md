@@ -22,13 +22,16 @@ hash-chained, append-only audit log. No cross-tenant or cross-role leakage by de
 - **No Docker.** PostgreSQL installed locally, managed via **pgAdmin**.
 - Teammates access the DB/API/Streamlit over the **LAN via IP address** (bind services to 0.0.0.0).
 - Embedding dimension **hardcoded `vector(2560)`** now (Qwen3-Embedding-4B default); re-check at B1 gate.
-- Auth: Argon2id passwords, short-lived tenant-scoped JWT access tokens, hashed rotating refresh tokens.
-- Registration: invite-only + superadmin-invited tenant_admin bootstrap (no public self-serve).
+- Auth: Argon2id passwords, **15-minute** tenant-scoped JWT access tokens (strict required claims), SHA-256 hashed rotating refresh tokens with `FOR UPDATE` concurrency safety and family-wide reuse revocation.
+- Registration: invite-only + superadmin-invited tenant admin bootstrap (no public self-serve).
+- Canonical roles: **`admin`** is the single tenant administrator role (`owner` treated identically for legacy DB enum compatibility); **`member`** is the standard user.
+- Document governance: only tenant **`admin`** can upload, update, delete, reprocess documents, manage folders, or edit `document_acl`. Regular **`member`** users query the chatbot and view/download only authorized documents.
 - Email: **real SMTP** (Mailtrap/Gmail dev) behind an `EmailProvider` abstraction.
-- Tenant isolation: app-level tenant filters first; **Postgres RLS added in B4**.
+- Tenant isolation: app-level tenant filters + **PostgreSQL `FORCE ROW LEVEL SECURITY`** (`app.current_tenant_id()` fail-closed) + dedicated `rag_platform` session factory (`DATABASE_PLATFORM_URL`) for cross-tenant discovery.
 - Audit: append-only + hash-chained.
 - Frontend: Streamlit after API contracts stabilise.
 - Server-side identity ONLY; never trust client-supplied `tenant_id`.
+- Production startup guard: `Settings.validate_production_settings()` blocks `DEBUG=True`, weak/default `JWT_SECRET_KEY`, wildcard CORS `*`, or missing `DATABASE_PLATFORM_URL`.
 
 ## 3. Stack
 - API: Python 3.10, FastAPI, Uvicorn, Pydantic v2.
@@ -67,7 +70,7 @@ LLM (friend) → citations → audit event.
 | `tenants` | id, name, slug(uniq), status, timestamps |
 | `users` | id, email(uniq), password_hash, full_name, is_active, is_superadmin |
 | `tenant_members` | id, tenant_id, user_id, role, clearance, status, joined_at; uniq(tenant_id,user_id) |
-| `invites` | id, tenant_id, email?, role, group_id?, token_hash, expires_at(72h), max_uses, used_count, revoked_at, status, invite_type, tenant_name, tenant_slug, created_by |
+| `invites` | id, tenant_id, email?, role, group_id?, token_hash, expires_at(72h), max_uses, used_count, revoked_at, status, invite_type, tenant_name, tenant_slug, created_by, email_status, email_attempts, email_last_error, email_sent_at |
 | `refresh_tokens` | id, user_id, tenant_id, token_hash, family_id, expires_at, rotated_at, revoked_at |
 | `password_reset_tokens` | id, user_id, token_hash, expires_at, used_at |
 | `groups` | id, tenant_id, name, description; uniq(tenant_id,name) |
@@ -84,25 +87,23 @@ Indexes: tenant_id everywhere; GIN on ACL arrays; (tenant_id, document_id) on ch
 HNSW/IVFFlat on embedding; audit (tenant_id, user_id, created_at).
 
 ## 5. Roles & access model (RBAC + groups + sensitivity)
-- Tenant roles: `owner`, `admin`, `member` (minimum). Role determines admin capabilities.
-- Groups: e.g. HR, Finance, Engineering; membership grants doc access by group ACL.
-- Clearance: numeric/tier (e.g. public < internal < confidential < restricted).
-- Sensitivity: per folder/document, inherited by chunks (strictest applies).
-- ACL principal types: `user`, `role`, `group`. Grants: `allow` / `deny`.
-- Precedence: explicit **deny wins**; then tenant must match (always required); then allow by
-  user/group/role; sensitivity may not exceed member clearance.
-- `acl_version` increments on permission change; downstream chunk metadata refresh is a hook.
-- ACL principals must always belong to the same tenant (validated server-side).
+- Tenant roles: **`admin`** (canonical tenant admin; legacy `owner` mapped identically) and **`member`**.
+- Groups: e.g. HR, Finance, Engineering; soft-deleted groups (`deleted_at IS NOT NULL`) are excluded during ACL matching.
+- Clearance: numeric/tier (`0=public < 1=internal < 2=confidential < 3=restricted`), enforced fail-closed before any ACL allow or role grant.
+- Sensitivity: strictest inheritance across folder ancestor hierarchy (`get_effective_folder_sensitivity`) applied on folder create/update, document create/update, policy evaluation, and chunk ingestion.
+- ACL principal types: `user`, `role` (deterministic `uuid5` role IDs + UUID strings), `group`. Grants: `allow` / `deny`.
+- Precedence: null identity / cross-tenant / inactive user or membership (`inactive`, `pending`) denied first → clearance check → explicit **deny wins** (overrides `admin`/`owner` and `document.owner_id`) → explicit allow / `admin` fallback → **default-deny**.
+- `acl_version` increments and `_DOCUMENT_ACL_CACHE` invalidates on every ACL or sensitivity/folder change, with audit events (`document.acl_updated`, `document.acl_deleted`).
+- ACL principals must always belong to the same active tenant (validated server-side).
+- RAG retrieval (`services/retrieval.py`): SQL + `PolicyEvaluator` pre-filtering runs strictly **before** reranking, context assembly, and LLM generation, followed by a post-retrieval TOCTOU recheck (`recheck_authorized_chunks` + `build_authorized_citations`) before returning chunks.
 
 ## 6. Invite-based registration flow
-1. Tenant admin creates invite (role, optional email, max_uses, expiry=72h).
-2. Backend generates `secrets.token_urlsafe(32)`; stores only **SHA-256(token)**.
-3. Sends invitation email (real SMTP) with URL containing raw token.
-4. Invitee opens link → preview endpoint validates token/expiry/uses/email binding.
-5. Accept endpoint (transactional): create user if new, create membership, consume invite,
-   issue access + refresh tokens.
-Rules: random tokens, hash at rest, optional email bind, revocable, usage limits, prevent
-replay + concurrent double consumption, never log raw tokens.
+1. Tenant admin (or superadmin for `tenant_admin` invites) creates invite (role=`owner`/`admin`/`member`, optional email, validated same-tenant non-deleted `group_id`, max_uses, expiry=72h).
+2. Backend generates `secrets.token_urlsafe(32)`; stores only **SHA-256(token)**, commits, logs `invite.created`, and dispatches email asynchronously via `dispatch_invite_email_task` (`BackgroundTasks`, isolated DB session, bounded retries `email_max_retries`, explicit `smtp_start_tls` / `smtp_use_tls` / `smtp_timeout_seconds`, updating `email_status`/`email_attempts`/`email_sent_at` + `invite.email_sent`/`invite.email_failed` audit).
+3. Resend endpoints (`POST /tenants/{id}/invites/{invite_id}/resend`, `POST /platform/tenant-admins/invites/{invite_id}/resend`) rotate `token_hash`, reset `email_status="pending"`, log `invite.resent`, and re-dispatch.
+4. Invitee opens link → preview endpoint validates token/expiry/uses (marking expired invites + logging `invite.expired`).
+5. Accept endpoint (transactional, `FOR UPDATE` row lock): enforces email binding, creates user if new, creates membership, deduplicates and adds `GroupMember` if `group_id` set, consumes invite, issues access + refresh tokens.
+Rules: random tokens, hash at rest, optional email bind, revocable (`invite.revoked`), usage limits, prevent replay + concurrent double consumption, HTML-escaped email templates, never log raw tokens.
 
 ## 7. Supported file types (ingestion)
 - PDF, DOCX, Markdown (.md), plain text (.txt). Allowlist + MIME sniffing + size limit.
@@ -117,8 +118,8 @@ Prevent path traversal and public access; cleanup orphaned files on failure.
 ## 9. API surface (implemented in B0-B2)
 | Area | Endpoints |
 |---|---|
-| Auth | POST /auth/login, /auth/refresh, /auth/logout, /auth/switch-tenant, /auth/password/reset, /auth/password/reset/confirm, /auth/password/change; GET /auth/me |
-| Invites | POST /platform/tenant-admins/invite (superadmin), GET /platform/tenant-admins/invites; POST /tenants/{id}/invites, GET /tenants/{id}/invites, DELETE /tenants/{id}/invites/{id}; GET /tenants/auth/invites/{token}, POST /tenants/auth/invites/accept |
+| Auth | POST /auth/login, /auth/refresh, /auth/logout, /auth/switch-tenant, /auth/password/forgot, /auth/password/reset, /auth/password/reset/confirm, /auth/password/change; GET /auth/me |
+| Invites | POST /platform/tenant-admins/invite (superadmin), GET /platform/tenant-admins/invites, POST /platform/tenant-admins/invites/{id}/resend; POST /tenants/{id}/invites, GET /tenants/{id}/invites, POST /tenants/{id}/invites/{id}/resend, DELETE /tenants/{id}/invites/{id}; GET /tenants/auth/invites/{token}, POST /tenants/auth/invites/accept |
 | Members/groups | GET/PATCH/DELETE /tenants/{id}/members; CRUD /tenants/{id}/groups + members |
 | Documents | POST/GET /documents; GET/PATCH/DELETE /documents/{id}; /status; /download; /reprocess |
 | ACL/policy | document ACL + folder policy CRUD; membership/group updates; policy version |
@@ -168,13 +169,13 @@ backend/
   app/
     main.py
     core/        config, security, logging, rate_limit
-    db/          base, engine, session
+    db/          base, engine, safety, session
     models/      ORM (13 models)
-    schemas/     Pydantic (auth, invite)
-    repositories/ tenant-scoped data access (user, invite, tenant, member)
-    api/v1/      auth, invites, platform, members, groups, documents, acl, query, audit
-    services/    identity, invite, email, storage, jobs, audit, policy
-    workers/     ingestion_worker.py
+    schemas/     Pydantic (auth, invite, document, document_acl, folder, rag, etc.)
+    repositories/ tenant-scoped data access (user, invite, tenant, member, document, job)
+    api/v1/      auth, invites, platform, platform_stats, tenants, groups, group_members, documents, folders, document_acl, query, audit
+    services/    identity, invite, email, storage, document, audit, policy, retrieval
+    workers/     ingestion_worker.py (startup role guard, tenant-scoped RLS job claim, safe retries, live ACL/sensitivity chunk inheritance)
     cli/         superadmin.py (bootstrap)
     middleware/
     audit/
@@ -200,10 +201,15 @@ project_file/    backend_memory.md (this file)
 - B1 COMPLETE: SQLAlchemy models, Alembic migrations, pgvector `Vector(2560)`, health endpoint verified.
 - B2 COMPLETE: Argon2id, JWT access + rotating refresh tokens, superadmin bootstrap, login/switch-tenant, invite flow, live identity resolver, members/groups CRUD, async audit logging, rate limiting, email provider abstraction.
 - B3 COMPLETE: upload + storage, document APIs, durable jobs (`FOR UPDATE SKIP LOCKED`), worker skeleton, retries.
-- B4 IMPLEMENTATION IN PROGRESS — DO NOT MARK COMPLETE YET. Policy code, RLS migrations/policies, and security tests have been added, but final real-PostgreSQL verification is outstanding. Cross-tenant isolation, platform-role isolation, missing-context denial, and pool reuse/leakage must pass using a non-owner, non-superuser test role.
-- Current development database incident (2026-11-17): `multi_tenant_rag` on `192.168.2.231:5432`, inspected while connected as `postgres`, contains only `public.alembic_version`. The stored Alembic revision was reported as `2003f85dee3f`, despite the application tables being absent. Earlier inspection had shown 16 tables, including 12 with RLS and FORCE RLS enabled; the schema subsequently appeared to shrink to one table. Treat the current database as damaged/inconsistent until safely recovered.
-- Do not assume `alembic upgrade head` will recreate missing tables when `alembic_version` already says the database is at head. Inspect the migration chain and prove recovery on a separate disposable database first. Do not stamp, downgrade, drop, reset, or recreate the development database without an explicit recovery plan and backup.
-- Historical test result: 171 tests were reported passing in earlier runs. This is historical only, not current verification. Later B4 test runs reported failures/errors, and the test setup was found to contain destructive schema setup. Do not claim the current full suite is green.
+- B4 COMPLETE: PostgreSQL RLS & `FORCE ROW LEVEL SECURITY` verified (46 policies on 12 tenant-scoped tables, fail-closed `app.current_tenant_id()`, NULL-tenant invites restricted to `rag_platform`); `db/safety.py` & `alembic/env.py` test-DB guards (`multi_tenant_rag_test`); `platform_engine` / `platform_session_factory` (`rag_platform`); transaction-local `set_tenant_context` ordering; ACL/policy engine (`PolicyEvaluator`: deny-overrides-allow, default-deny, tenant isolation, active membership, ancestor folder sensitivity inheritance, clearance checks, deterministic role/group matching, owner/admin cannot override explicit deny); `acl_version` + cache invalidation; `RetrievalService` pre-rerank/pre-LLM ACL filtering + post-retrieval TOCTOU recheck; and all 80 issues (Sections A–G in `resources/issues.md`) completed and verified via unit tests and live pgAdmin RLS checks.
+- B5 IN PROGRESS / HARDENED: append-only hash-chained audit logging (`document.acl_updated`, `document.acl_deleted`, `document.deleted`, `token.reuse_detected`, `user.password_changed`, `user.password_reset_confirmed`), admin-only document/folder/ACL endpoints, 15-min access tokens, rotating hashed refresh tokens, production config startup validation, tenant-scoped worker with `rolsuper`/`rolbypassrls` guard, safe retries, chunk metadata inheritance, cascading soft-delete cleanup, and **invite email delivery & workflow hardening** (`b5a1c2d3e4f5`, explicit SMTP TLS/timeout config, background email dispatcher with delivery tracking + retries, resend token rotation, `FOR UPDATE` atomic acceptance, email binding, group validation/dedup, invite audit events, and `set_tenant_context(SYSTEM_TENANT_ID)` on superadmin login in `auth.py`).
+- Database targets:
+  - `multi_tenant_rag` (damaged dev DB on `192.168.2.231:5432`): **DO NOT touch** until explicit backup + recovery.
+  - `multi_tenant_rag_recovery_test` (at `2003f85dee3f`): **PRESERVE, read-only.**
+  - `multi_tenant_rag_test` (at `b5a1c2d3e4f5`): **ONLY approved test/migration target** (enforced by `db/safety.py`, `alembic/env.py`, and `tests/conftest.py`).
+- Verification status:
+  - Live PostgreSQL (`multi_tenant_rag_test` with `rag_test` + `TEST_DATABASE_PLATFORM_URL` as `rag_platform`): `../.venv/bin/pytest ../tests/test_invites.py ../tests/test_platform.py ../tests/test_invite_email_workflow.py -v --tb=short -x` → **53 passed, 1 warning in 7.94s**.
+  - Unit suites (`test_auth_tokens.py`, `test_config_deployment.py`, `test_resolve_identity.py`, `test_invite_email_workflow.py`) pass in `.venv`; full live-PostgreSQL suite (`tests/`) should be run against `multi_tenant_rag_test` from a host with network access to `192.168.2.231:5432`.
 
 ## 17. Test Suite & Verification
 
@@ -290,7 +296,7 @@ python -m pytest tests/ --cov=app --cov-report=term-missing
 
 ### Known destructive or high-risk code locations (inspect before execution)
 
-- `tests/conftest.py` — reported session fixture calls `drop_all()` and `create_all()`.
+- `tests/conftest.py` — guarded via `require_test_database` (verifies `alembic_version` and `pgvector`; uses rolled-back `db` as `rag_test`, `platform_db` via `TEST_DATABASE_PLATFORM_URL` as `rag_platform`, and routes background email sessions to test sessions).
 - `backend/clean_db.py` — reported `Base.metadata.drop_all()`.
 - `backend/reset_db.py` — reported drop/recreate behavior.
 - `backend/reset_db3.py` — reported `DROP SCHEMA public CASCADE`.

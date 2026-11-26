@@ -288,8 +288,12 @@ class InviteRepository:
     async def get_by_id(self, invite_id: UUID) -> Optional[Invite]:
         return await self.db.get(Invite, invite_id)
 
-    async def get_by_token_hash(self, token_hash: str) -> Optional[Invite]:
+    async def get_by_token_hash(
+        self, token_hash: str, for_update: bool = False
+    ) -> Optional[Invite]:
         stmt = select(Invite).where(Invite.token_hash == token_hash)
+        if for_update:
+            stmt = stmt.with_for_update()
         result = await self.db.execute(stmt)
         return result.scalar_one_or_none()
 

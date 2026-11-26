@@ -235,15 +235,16 @@ class DocumentService:
 
         await self.doc_repo.delete(document)
         storage_service.delete_file(tenant_id, document_id)
+        from uuid import uuid4
         from app.services.audit import log_audit_event
         await log_audit_event(
             db=self.db,
             tenant_id=tenant_id,
+            user_id=user_id,
             event_type="document.deleted",
-            resource_type="document",
-            resource_id=document_id,
-            actor_id=user_id,
-            details={"filename": document.filename},
+            request_id=uuid4(),
+            ip=None,
+            metadata={"document_id": str(document_id), "filename": document.filename},
         )
         return True
 

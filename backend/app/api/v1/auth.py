@@ -80,6 +80,8 @@ async def login(
     client_ip = request.client.host if request.client else None
 
     # Superadmin login - use system tenant ID with refresh token
+    from app.db.session import set_tenant_context
+
     if user.is_superadmin:
         access_token, _ = create_access_token(
             user_id=str(user.id),
@@ -99,6 +101,9 @@ async def login(
         )
         refresh_hash = hash_token(refresh_token)
         expires_at = datetime.now(timezone.utc) + timedelta(days=settings.refresh_token_expire_days)
+        if not db.in_transaction():
+            await db.begin()
+        await set_tenant_context(db, SYSTEM_TENANT_ID)
         await refresh_repo.create(user.id, SYSTEM_TENANT_ID, refresh_hash, family_id, expires_at)
 
         # Audit log: superadmin login
@@ -121,7 +126,6 @@ async def login(
     # Issue 49 (D-11): Resolve tenant membership before executing tenant-protected queries.
     # tenant_members and tenants have FORCE ROW LEVEL SECURITY. We safely query memberships
     # via get_user_tenants (which uses platform_session_factory / BYPASSRLS when available).
-    from app.db.session import set_tenant_context
 
     memberships = await get_user_tenants(db, user.id)
     if not memberships:

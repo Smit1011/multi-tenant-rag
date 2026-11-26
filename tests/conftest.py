@@ -131,20 +131,123 @@ async def db() -> AsyncIterator[AsyncSession]:
 
 
 @pytest_asyncio.fixture(scope="function")
-async def client(db: AsyncSession) -> AsyncIterator[httpx.AsyncClient]:
+async def platform_db(db: AsyncSession) -> AsyncIterator[AsyncSession]:
+    """Use the dedicated test database as rag_platform with transaction rollback."""
+    settings = get_settings()
+
+    if not settings.test_database_platform_url:
+        yield db
+        return
+
+    require_test_database(
+        settings.test_database_platform_url,
+        "pytest platform database session",
+        expected_username="rag_platform",
+    )
+
+    platform_engine = create_async_engine(
+        settings.test_database_platform_url,
+        poolclass=NullPool,
+    )
+
+    try:
+        async with platform_engine.connect() as conn:
+            transaction = await conn.begin()
+            session = AsyncSession(
+                bind=conn,
+                expire_on_commit=False,
+                join_transaction_mode="create_savepoint",
+            )
+            try:
+                yield session
+            finally:
+                await session.close()
+                await transaction.rollback()
+    finally:
+        await platform_engine.dispose()
+
+
+@pytest_asyncio.fixture(scope="function")
+async def client(db: AsyncSession, platform_db: AsyncSession) -> AsyncIterator[httpx.AsyncClient]:
     """Create a test client with database dependency override."""
+    import app.db.session as db_session
+
+    class _TestSessionProxy:
+        def __init__(self, session: AsyncSession) -> None:
+            self._session = session
+
+        def begin(self):
+            return self._session.begin_nested()
+
+        def __getattr__(self, name: str):
+            return getattr(self._session, name)
+
+    class _TestSessionCtx:
+        def __init__(self, session: AsyncSession) -> None:
+            self._proxy = _TestSessionProxy(session)
+
+        async def __aenter__(self) -> _TestSessionProxy:
+            return self._proxy
+
+        async def __aexit__(self, exc_type, exc, tb) -> None:
+            return None
+
+    orig_platform_factory = db_session.platform_session_factory
+    orig_async_factory = db_session.async_session_factory
+    orig_get_platform_factory = db_session.get_platform_session_factory
+
+    db_session.platform_session_factory = None
+    db_session.async_session_factory = lambda: _TestSessionCtx(db)
+    db_session.get_platform_session_factory = lambda: (lambda: _TestSessionCtx(platform_db))
+
     app.dependency_overrides[get_db_dep] = lambda: db
-    app.dependency_overrides[get_platform_db_dep] = lambda: db
+    app.dependency_overrides[get_platform_db_dep] = lambda: platform_db
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as test_client:
-        yield test_client
-    app.dependency_overrides.clear()
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as test_client:
+            yield test_client
+    finally:
+        app.dependency_overrides.clear()
+        db_session.platform_session_factory = orig_platform_factory
+        db_session.async_session_factory = orig_async_factory
+        db_session.get_platform_session_factory = orig_get_platform_factory
+
+
+@pytest_asyncio.fixture
+async def platform_tenant(platform_db: AsyncSession) -> Tenant:
+    tenant = Tenant(
+        id=uuid4(),
+        name="Platform Test Tenant",
+        slug=f"platform-tenant-{uuid4().hex[:8]}",
+        status="active",
+    )
+    platform_db.add(tenant)
+    await platform_db.flush()
+    await platform_db.refresh(tenant)
+    return tenant
+
+
+@pytest_asyncio.fixture
+async def platform_tenant2(platform_db: AsyncSession) -> Tenant:
+    tenant = Tenant(
+        id=uuid4(),
+        name="Platform Second Tenant",
+        slug=f"platform-tenant2-{uuid4().hex[:8]}",
+        status="active",
+    )
+    platform_db.add(tenant)
+    await platform_db.flush()
+    await platform_db.refresh(tenant)
+    return tenant
 
 
 @pytest_asyncio.fixture
 async def tenant(db: AsyncSession) -> Tenant:
+    from app.db.session import set_tenant_context
+    tenant_id = uuid4()
+    await set_tenant_context(db, tenant_id)
     tenant = Tenant(
-        id=uuid4(),
+        id=tenant_id,
         name="Test Tenant",
         slug=f"test-tenant-{uuid4().hex[:8]}",
         status="active",
@@ -157,8 +260,11 @@ async def tenant(db: AsyncSession) -> Tenant:
 
 @pytest_asyncio.fixture
 async def tenant2(db: AsyncSession) -> Tenant:
+    from app.db.session import set_tenant_context
+    tenant_id = uuid4()
+    await set_tenant_context(db, tenant_id)
     tenant = Tenant(
-        id=uuid4(),
+        id=tenant_id,
         name="Second Tenant",
         slug=f"second-tenant-{uuid4().hex[:8]}",
         status="active",
@@ -168,23 +274,70 @@ async def tenant2(db: AsyncSession) -> Tenant:
     return tenant
 
 
-@pytest_asyncio.fixture
-async def superadmin_user(db: AsyncSession) -> User:
-    user = User(
-        id=uuid4(),
-        email="superadmin@example.com",
-        password_hash=hash_password("SuperAdmin@123"),
-        full_name="Super Admin",
-        is_active=True,
-        is_superadmin=True,
-    )
-    db.add(user)
-    await db.commit()
-    return user
+@pytest_asyncio.fixture(scope="session")
+async def superadmin_user(create_tables) -> AsyncIterator[User]:
+    from sqlalchemy import select
+    from app.db.session import set_tenant_context
+
+    settings = get_settings()
+    if not settings.test_database_url:
+        raise RuntimeError("TEST_DATABASE_URL is not configured.")
+
+    engine = create_async_engine(settings.test_database_url, poolclass=NullPool)
+    created_user_id = None
+    created_system_tenant = False
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            await set_tenant_context(session, SYSTEM_TENANT_ID)
+            if await session.get(Tenant, SYSTEM_TENANT_ID) is None:
+                session.add(
+                    Tenant(
+                        id=SYSTEM_TENANT_ID,
+                        name="System",
+                        slug="system",
+                        status="active",
+                    )
+                )
+                created_system_tenant = True
+                await session.flush()
+
+            result = await session.execute(
+                select(User).where(User.email == "superadmin@example.com")
+            )
+            user = result.scalar_one_or_none()
+            if user is None:
+                user = User(
+                    id=uuid4(),
+                    email="superadmin@example.com",
+                    password_hash=hash_password("SuperAdmin@123"),
+                    full_name="Super Admin",
+                    is_active=True,
+                    is_superadmin=True,
+                )
+                session.add(user)
+                created_user_id = user.id
+            await session.commit()
+
+        yield user
+    finally:
+        if created_user_id is not None or created_system_tenant:
+            async with AsyncSession(engine, expire_on_commit=False) as cleanup_session:
+                await set_tenant_context(cleanup_session, SYSTEM_TENANT_ID)
+                if created_user_id is not None:
+                    existing_user = await cleanup_session.get(User, created_user_id)
+                    if existing_user is not None:
+                        await cleanup_session.delete(existing_user)
+                if created_system_tenant:
+                    existing_tenant = await cleanup_session.get(Tenant, SYSTEM_TENANT_ID)
+                    if existing_tenant is not None:
+                        await cleanup_session.delete(existing_tenant)
+                await cleanup_session.commit()
+        await engine.dispose()
 
 
 @pytest_asyncio.fixture
 async def tenant_admin_user(db: AsyncSession, tenant) -> tuple[User, TenantMember]:
+    from app.db.session import set_tenant_context
     user_id = uuid4()
     user = User(
         id=user_id,
@@ -194,8 +347,9 @@ async def tenant_admin_user(db: AsyncSession, tenant) -> tuple[User, TenantMembe
         is_active=True,
     )
     db.add(user)
-    await db.commit()
+    await db.flush()
 
+    await set_tenant_context(db, tenant.id)
     member = TenantMember(
         id=uuid4(),
         tenant_id=tenant.id,
@@ -205,12 +359,13 @@ async def tenant_admin_user(db: AsyncSession, tenant) -> tuple[User, TenantMembe
         status=MemberStatus.active,
     )
     db.add(member)
-    await db.commit()
+    await db.flush()
     return user, member
 
 
 @pytest_asyncio.fixture
 async def regular_user(db: AsyncSession, tenant) -> tuple[User, TenantMember]:
+    from app.db.session import set_tenant_context
     user_id = uuid4()
     user = User(
         id=user_id,
@@ -220,8 +375,9 @@ async def regular_user(db: AsyncSession, tenant) -> tuple[User, TenantMember]:
         is_active=True,
     )
     db.add(user)
-    await db.commit()
+    await db.flush()
 
+    await set_tenant_context(db, tenant.id)
     member = TenantMember(
         id=uuid4(),
         tenant_id=tenant.id,
@@ -231,13 +387,15 @@ async def regular_user(db: AsyncSession, tenant) -> tuple[User, TenantMember]:
         status=MemberStatus.active,
     )
     db.add(member)
-    await db.commit()
+    await db.flush()
     return user, member
 
 
 @pytest_asyncio.fixture
 async def folder(db: AsyncSession, tenant, tenant_admin_user: tuple) -> UUID:
+    from app.db.session import set_tenant_context
     user, _ = tenant_admin_user
+    await set_tenant_context(db, tenant.id)
     folder = Folder(
         id=uuid4(),
         tenant_id=tenant.id,
@@ -247,7 +405,7 @@ async def folder(db: AsyncSession, tenant, tenant_admin_user: tuple) -> UUID:
         created_by=user.id,
     )
     db.add(folder)
-    await db.commit()
+    await db.flush()
     return folder.id
 
 

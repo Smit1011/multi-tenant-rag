@@ -42,7 +42,10 @@ class Settings(BaseSettings):
     smtp_user: str = ""
     smtp_password: str = ""
     smtp_from: str = "no-reply@example.com"
-    smtp_use_tls: bool = True
+    smtp_use_tls: bool = False
+    smtp_start_tls: bool = True
+    smtp_timeout_seconds: float = 10.0
+    email_max_retries: int = 3
 
     redis_url: str = "redis://localhost:6379/0"
 
