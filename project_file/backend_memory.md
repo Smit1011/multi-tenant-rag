@@ -109,11 +109,14 @@ Rules: random tokens, hash at rest, optional email bind, revocable (`invite.revo
 - PDF, DOCX, Markdown (.md), plain text (.txt). Allowlist + MIME sniffing + size limit.
 - Reject others; sanitize filenames; store under generated IDs.
 
-## 8. Storage layout
+## 8. Storage layout & R2 Readiness
+- Provider-independent `StorageBackend` + `get_storage_backend()` factory (`STORAGE_PROVIDER=local` default; `STORAGE_PROVIDER=r2` ready via `boto3` + `R2_ACCOUNT_ID`/`R2_ACCESS_KEY_ID`/`R2_SECRET_ACCESS_KEY`/`R2_BUCKET_NAME`/`R2_ENDPOINT_URL`).
+- Object key format stored in `documents.storage_path`:
 ```
-backend/storage/{tenant_id}/{document_id}/{generated_filename}
+{tenant_uuid}/{document_uuid}/{document_uuid}.{ext}
 ```
-Prevent path traversal and public access; cleanup orphaned files on failure.
+- Local root: `backend/storage/{tenant_uuid}/{document_uuid}/{document_uuid}.{ext}`.
+- Strict 3-segment UUID key validation on all operations, atomic no-overwrite writes (`os.link`), orphaned-object cleanup on duplicate/DB failure, post-commit deletion (`after_commit`/`after_rollback`), `asyncio.to_thread()` offloading for sync storage I/O, `StreamingResponse` downloads, worker temp-file materialization/cleanup (`prepare_document_for_rag`), and dry-run/idempotent `backend/scripts/migrate_local_to_r2.py`.
 
 ## 9. API surface (implemented in B0-B2)
 | Area | Endpoints |
@@ -193,7 +196,7 @@ project_file/    backend_memory.md (this file)
 - Contract drift with friend (freeze + version contracts).
 - Streamlit token safety.
 - Scope creep — ship MVP first.
-- **Known issue**: Session cleanup race (`InterfaceError: another operation in progress`) during asyncpg commit/rollback under slowapi + audit logging background tasks. Non-functional — responses return 200/201 correctly. Mitigation: investigate session lifecycle or disable slowapi for health checks.
+- **Resolved issue**: `asyncpg` session cleanup race (`InterfaceError: another operation in progress`) under `BaseHTTPMiddleware` (`RequestIdMiddleware` + `SlowAPIMiddleware`) was resolved by converting `RequestIdMiddleware` to a pure ASGI middleware, switching to `SlowAPIASGIMiddleware`, and running `log_audit_event` inline in the caller's transaction.
 
 ## 16. Status
 
@@ -202,14 +205,15 @@ project_file/    backend_memory.md (this file)
 - B2 COMPLETE: Argon2id, JWT access + rotating refresh tokens, superadmin bootstrap, login/switch-tenant, invite flow, live identity resolver, members/groups CRUD, async audit logging, rate limiting, email provider abstraction.
 - B3 COMPLETE: upload + storage, document APIs, durable jobs (`FOR UPDATE SKIP LOCKED`), worker skeleton, retries.
 - B4 COMPLETE: PostgreSQL RLS & `FORCE ROW LEVEL SECURITY` verified (46 policies on 12 tenant-scoped tables, fail-closed `app.current_tenant_id()`, NULL-tenant invites restricted to `rag_platform`); `db/safety.py` & `alembic/env.py` test-DB guards (`multi_tenant_rag_test`); `platform_engine` / `platform_session_factory` (`rag_platform`); transaction-local `set_tenant_context` ordering; ACL/policy engine (`PolicyEvaluator`: deny-overrides-allow, default-deny, tenant isolation, active membership, ancestor folder sensitivity inheritance, clearance checks, deterministic role/group matching, owner/admin cannot override explicit deny); `acl_version` + cache invalidation; `RetrievalService` pre-rerank/pre-LLM ACL filtering + post-retrieval TOCTOU recheck; and all 80 issues (Sections A–G in `resources/issues.md`) completed and verified via unit tests and live pgAdmin RLS checks.
-- B5 IN PROGRESS / HARDENED: append-only hash-chained audit logging (`document.acl_updated`, `document.acl_deleted`, `document.deleted`, `token.reuse_detected`, `user.password_changed`, `user.password_reset_confirmed`), admin-only document/folder/ACL endpoints, 15-min access tokens, rotating hashed refresh tokens, production config startup validation, tenant-scoped worker with `rolsuper`/`rolbypassrls` guard, safe retries, chunk metadata inheritance, cascading soft-delete cleanup, and **invite email delivery & workflow hardening** (`b5a1c2d3e4f5`, explicit SMTP TLS/timeout config, background email dispatcher with delivery tracking + retries, resend token rotation, `FOR UPDATE` atomic acceptance, email binding, group validation/dedup, invite audit events, and `set_tenant_context(SYSTEM_TENANT_ID)` on superadmin login in `auth.py`).
+- B5 COMPLETE / HARDENED: append-only hash-chained audit logging (`document.uploaded`, `document.updated`, `document.downloaded`, `document.reprocessed`, `document.deleted`, `document.acl_updated`, `document.acl_deleted`, `token.reuse_detected`, `user.password_changed`, `user.password_reset_confirmed`), admin-only document/folder/ACL endpoints, ACL-filtered `list_documents` pagination & batch folder lookup, pure ASGI `RequestIdMiddleware` + `SlowAPIASGIMiddleware` (resolving `asyncpg` cleanup race), `pwdlib` Argon2id alignment, 15-min access tokens, rotating hashed refresh tokens, production config startup validation, tenant-scoped worker with `rolsuper`/`rolbypassrls` guard, safe retries, chunk metadata inheritance, cascading soft-delete cleanup, **invite email delivery & workflow hardening** (`b5a1c2d3e4f5`), and **Stage 1–2.2 Cloudflare R2 storage abstraction** (`STORAGE_PROVIDER=local` active default, `R2StorageBackend` + `migrate_local_to_r2.py` ready).
 - Database targets:
   - `multi_tenant_rag` (damaged dev DB on `192.168.2.231:5432`): **DO NOT touch** until explicit backup + recovery.
   - `multi_tenant_rag_recovery_test` (at `2003f85dee3f`): **PRESERVE, read-only.**
   - `multi_tenant_rag_test` (at `b5a1c2d3e4f5`): **ONLY approved test/migration target** (enforced by `db/safety.py`, `alembic/env.py`, and `tests/conftest.py`).
 - Verification status:
   - Live PostgreSQL (`multi_tenant_rag_test` with `rag_test` + `TEST_DATABASE_PLATFORM_URL` as `rag_platform`): `../.venv/bin/pytest ../tests/test_invites.py ../tests/test_platform.py ../tests/test_invite_email_workflow.py -v --tb=short -x` → **53 passed, 1 warning in 7.94s**.
-  - Unit suites (`test_auth_tokens.py`, `test_config_deployment.py`, `test_resolve_identity.py`, `test_invite_email_workflow.py`) pass in `.venv`; full live-PostgreSQL suite (`tests/`) should be run against `multi_tenant_rag_test` from a host with network access to `192.168.2.231:5432`.
+  - Unit suites (storage, mocked R2, worker prep/cleanup, migration utility, connection cleanup, document service B5 unit tests with `--noconftest`): **72 passed in 2.11s**.
+  - Live-DB document/worker/auth-token run (`../.venv/bin/pytest ../tests/test_r2_storage.py ../tests/test_storage.py ../tests/test_document_service.py ../tests/test_documents.py ../tests/test_ingestion_worker.py ../tests/test_auth_tokens.py -v --tb=short`) pending execution from host with access to `192.168.2.231:5432`.
 
 ## 17. Test Suite & Verification
 

@@ -515,21 +515,21 @@ async def superadmin_token(client: httpx.AsyncClient, superadmin_user) -> str:
 
 
 @pytest_asyncio.fixture
-async def tenant_admin_token(client: httpx.AsyncClient, tenant_admin_user: tuple) -> str:
+async def tenant_admin_token(client: httpx.AsyncClient, tenant: Tenant, tenant_admin_user: tuple) -> str:
     user, _ = tenant_admin_user
     response = await client.post(
         "/auth/login",
-        json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": "test-tenant"},
+        json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": tenant.slug},
     )
     return response.json()["access_token"]
 
 
 @pytest_asyncio.fixture
-async def regular_user_token(client: httpx.AsyncClient, regular_user: tuple) -> str:
+async def regular_user_token(client: httpx.AsyncClient, tenant: Tenant, regular_user: tuple) -> str:
     user, _ = regular_user
     response = await client.post(
         "/auth/login",
-        json={"email": "user@example.com", "password": "UserPass@123", "tenant_slug": "test-tenant"},
+        json={"email": "user@example.com", "password": "UserPass@123", "tenant_slug": tenant.slug},
     )
     return response.json()["access_token"]
 

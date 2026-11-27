@@ -49,9 +49,16 @@ class Settings(BaseSettings):
 
     redis_url: str = "redis://localhost:6379/0"
 
+    storage_provider: str = "local"
     storage_root: str = "storage"
     max_upload_bytes: int = 25 * 1024 * 1024
     allowed_upload_types: str = "pdf,docx,md,txt"
+
+    r2_account_id: str = ""
+    r2_access_key_id: str = ""
+    r2_secret_access_key: str = ""
+    r2_bucket_name: str = ""
+    r2_endpoint_url: str = ""
 
     embedding_dim: int = 2560
     invite_ttl_hours: int = 72
@@ -70,12 +77,51 @@ class Settings(BaseSettings):
     def is_production(self) -> bool:
         return self.app_env.lower() == "production"
 
+    @property
+    def resolved_r2_endpoint_url(self) -> str:
+        if self.r2_endpoint_url.strip():
+            return self.r2_endpoint_url.strip().rstrip("/")
+        if self.r2_account_id.strip():
+            return f"https://{self.r2_account_id.strip()}.r2.cloudflarestorage.com"
+        return ""
+
+    def validate_storage_settings(self) -> None:
+        """Validate storage provider settings without requiring R2 credentials in local mode."""
+        provider = (self.storage_provider or "local").strip().lower()
+        if provider == "local":
+            return
+        if provider != "r2":
+            raise ValueError(
+                f"Unsupported STORAGE_PROVIDER '{self.storage_provider}'. Expected 'local' or 'r2'."
+            )
+
+        missing: list[str] = []
+        if not self.r2_access_key_id.strip():
+            missing.append("R2_ACCESS_KEY_ID")
+        if not self.r2_secret_access_key.strip():
+            missing.append("R2_SECRET_ACCESS_KEY")
+        if not self.r2_bucket_name.strip():
+            missing.append("R2_BUCKET_NAME")
+        if not self.resolved_r2_endpoint_url:
+            missing.append("R2_ENDPOINT_URL (or R2_ACCOUNT_ID)")
+
+        if missing:
+            raise ValueError(
+                "Cloudflare R2 storage selected (STORAGE_PROVIDER=r2), but required settings are missing: "
+                + ", ".join(missing)
+            )
+
     def validate_production_settings(self) -> None:
         """Validate critical security settings in production."""
         if not self.is_production:
             return
 
         errors: list[str] = []
+
+        try:
+            self.validate_storage_settings()
+        except ValueError as exc:
+            errors.append(str(exc))
 
         if self.debug:
             errors.append("DEBUG must be False in production.")

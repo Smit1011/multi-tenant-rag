@@ -1,25 +1,28 @@
 from __future__ import annotations
 
-import hashlib
+import asyncio
+import logging
 import secrets
-from datetime import datetime
-from pathlib import Path
-from typing import Optional
-from uuid import UUID
+from contextlib import suppress
+from pathlib import Path, PurePosixPath
+from typing import BinaryIO, Optional
+from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.models.document import Document, DocumentStatus
 from app.models.folder import Folder
 from app.models.job import IngestionJob
 from app.repositories.document import DocumentRepository, IngestionJobRepository
-from app.services.storage import storage_service
+from app.services.storage import LocalStorageService, StorageError, storage_service
 from app.services.policy import PolicyEvaluator, evaluate_document_access
 from app.services.identity import IdentityContext
 
 settings = get_settings()
+logger = logging.getLogger(__name__)
 
 
 class DocumentService:
@@ -68,54 +71,85 @@ class DocumentService:
         if folder is not None:
             effective_sensitivity = await PolicyEvaluator(self.db).get_effective_folder_sensitivity(folder.id)
 
-        storage_path, total_size, sha256 = storage_service.save_file(
-            tenant_id, UUID("00000000-0000-0000-0000-000000000000"), file_obj, filename, mime_type
+        document_id = uuid4()
+        storage_key, total_size, sha256 = await asyncio.to_thread(
+            storage_service.save_file,
+            tenant_id,
+            document_id,
+            file_obj,
+            filename,
+            mime_type,
         )
 
-        existing = await self.check_duplicate(tenant_id, sha256)
-        if existing:
-            storage_path.unlink(missing_ok=True)
-            raise ValueError(f"Document with same content already exists: {existing.id}")
+        try:
+            existing = await self.check_duplicate(tenant_id, sha256)
+            if existing:
+                raise ValueError(f"Document with same content already exists: {existing.id}")
 
-        document = await self.doc_repo.create(
+            document = await self.doc_repo.create(
+                document_id=document_id,
+                tenant_id=tenant_id,
+                owner_id=owner_id,
+                title=PurePosixPath(filename).stem,
+                filename=filename,
+                mime_type=mime_type,
+                size_bytes=total_size,
+                sha256=sha256,
+                storage_path=storage_key,
+                sensitivity=effective_sensitivity,
+                folder_id=folder_id,
+            )
+
+            idempotency_key = f"{document.id}:{secrets.token_urlsafe(16)}"
+            job = await self.job_repo.create(
+                document_id=document.id,
+                tenant_id=tenant_id,
+                payload={
+                    "storage_path": storage_key,
+                    "mime_type": mime_type,
+                    "sensitivity": effective_sensitivity,
+                    "acl_source": {"allowed_roles": [], "allowed_groups": [], "allowed_users": [], "denied_users": []},
+                },
+                idempotency_key=idempotency_key,
+            )
+
+            await self._log_document_audit(
+                tenant_id=tenant_id,
+                user_id=owner_id,
+                event_type="document.uploaded",
+                metadata={
+                    "document_id": str(document.id),
+                    "filename": filename,
+                    "mime_type": mime_type,
+                    "size_bytes": total_size,
+                    "folder_id": str(folder_id) if folder_id else None,
+                },
+            )
+
+            return document, job
+        except Exception:
+            with suppress(Exception):
+                await asyncio.to_thread(storage_service.delete_file, storage_key)
+            raise
+
+    async def _log_document_audit(
+        self,
+        tenant_id: UUID,
+        user_id: Optional[UUID],
+        event_type: str,
+        metadata: dict,
+    ) -> None:
+        from app.services.audit import log_audit_event
+
+        await log_audit_event(
+            db=self.db,
             tenant_id=tenant_id,
-            owner_id=owner_id,
-            title=Path(filename).stem,
-            filename=filename,
-            mime_type=mime_type,
-            size_bytes=total_size,
-            sha256=sha256,
-            storage_path=str(storage_path),
-            sensitivity=effective_sensitivity,
-            folder_id=folder_id,
+            user_id=user_id,
+            event_type=event_type,
+            request_id=uuid4(),
+            ip=None,
+            metadata=metadata,
         )
-
-        storage_path = self._move_file_to_document(tenant_id, document.id, storage_path)
-
-        document.storage_path = str(storage_path)
-        await self.db.flush()
-
-        idempotency_key = f"{document.id}:{secrets.token_urlsafe(16)}"
-        job = await self.job_repo.create(
-            document_id=document.id,
-            tenant_id=tenant_id,
-            payload={
-                "storage_path": str(storage_path),
-                "mime_type": mime_type,
-                "sensitivity": effective_sensitivity,
-                "acl_source": {"allowed_roles": [], "allowed_groups": [], "allowed_users": [], "denied_users": []},
-            },
-            idempotency_key=idempotency_key,
-        )
-
-        return document, job
-
-    def _move_file_to_document(self, tenant_id: UUID, document_id: UUID, temp_path: Path) -> Path:
-        dest_path = storage_service.generate_storage_path(tenant_id, document_id, temp_path.name)
-        if dest_path != temp_path:
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            temp_path.rename(dest_path)
-        return dest_path
 
     async def _get_identity_context(self, user_id: UUID, tenant_id: UUID) -> Optional[IdentityContext]:
         from app.services.identity import resolve_identity
@@ -164,20 +198,33 @@ class DocumentService:
         status: Optional[str] = None,
         user_id: Optional[UUID] = None,
     ) -> tuple[list[Document], int]:
-        documents, total = await self.doc_repo.list_by_tenant(tenant_id, skip, limit, folder_id, status)
+        if user_id is None:
+            return await self.doc_repo.list_by_tenant(tenant_id, skip, limit, folder_id, status)
 
-        if user_id:
-            authorized_docs = []
-            for doc in documents:
-                folder = None
-                if doc.folder_id:
-                    folder = await self.db.get(Folder, doc.folder_id)
-                authorized = await self._authorize_document_access(user_id, doc, folder)
-                if authorized:
-                    authorized_docs.append(doc)
-            return authorized_docs, len(authorized_docs)
+        identity = await self._get_identity_context(user_id, tenant_id)
+        if not identity:
+            return [], 0
 
-        return documents, total
+        documents, _ = await self.doc_repo.list_by_tenant(
+            tenant_id, skip=0, limit=None, folder_id=folder_id, status=status
+        )
+        folder_ids = {doc.folder_id for doc in documents if doc.folder_id is not None}
+        folders_by_id: dict[UUID, Folder] = {}
+        if folder_ids:
+            folder_result = await self.db.execute(
+                select(Folder).where(Folder.id.in_(folder_ids))
+            )
+            folders_by_id = {f.id: f for f in folder_result.scalars().all()}
+
+        authorized_docs: list[Document] = []
+        for doc in documents:
+            folder = folders_by_id.get(doc.folder_id) if doc.folder_id else None
+            result = await evaluate_document_access(self.db, identity, doc, folder)
+            if result.allowed:
+                authorized_docs.append(doc)
+
+        total = len(authorized_docs)
+        return authorized_docs[skip : skip + limit], total
 
     async def update_document(
         self,
@@ -213,7 +260,19 @@ class DocumentService:
             if folder_sens > base_sens:
                 effective_sensitivity = folder_sens
 
-        return await self.doc_repo.update(document, title, folder_id, effective_sensitivity)
+        updated = await self.doc_repo.update(document, title, folder_id, effective_sensitivity)
+        await self._log_document_audit(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            event_type="document.updated",
+            metadata={
+                "document_id": str(updated.id),
+                "title": updated.title,
+                "folder_id": str(updated.folder_id) if updated.folder_id else None,
+                "sensitivity": updated.sensitivity,
+            },
+        )
+        return updated
 
     async def delete_document(
         self,
@@ -233,19 +292,40 @@ class DocumentService:
             if not authorized:
                 return False
 
+        storage_key = document.storage_path
         await self.doc_repo.delete(document)
-        storage_service.delete_file(tenant_id, document_id)
-        from uuid import uuid4
-        from app.services.audit import log_audit_event
-        await log_audit_event(
-            db=self.db,
+        await self._log_document_audit(
             tenant_id=tenant_id,
             user_id=user_id,
             event_type="document.deleted",
-            request_id=uuid4(),
-            ip=None,
             metadata={"document_id": str(document_id), "filename": document.filename},
         )
+
+        sync_session = getattr(self.db, "sync_session", None)
+        if isinstance(sync_session, Session):
+            executed = False
+
+            def _delete_after_commit(_session) -> None:
+                nonlocal executed
+                if executed:
+                    return
+                executed = True
+                if event.contains(_session, "after_rollback", _cancel_on_rollback):
+                    event.remove(_session, "after_rollback", _cancel_on_rollback)
+                try:
+                    storage_service.delete_file(storage_key)
+                except Exception:
+                    logger.exception("Failed to delete stored file after DB commit: %s", storage_key)
+
+            def _cancel_on_rollback(_session) -> None:
+                nonlocal executed
+                executed = True
+                if event.contains(_session, "after_commit", _delete_after_commit):
+                    event.remove(_session, "after_commit", _delete_after_commit)
+
+            event.listen(sync_session, "after_commit", _delete_after_commit, once=True)
+            event.listen(sync_session, "after_rollback", _cancel_on_rollback, once=True)
+
         return True
 
     async def get_status(
@@ -299,11 +379,57 @@ class DocumentService:
             if not authorized:
                 return None
 
-        path = Path(document.storage_path)
-        if not path.exists():
+        try:
+            if not await asyncio.to_thread(storage_service.file_exists, document.storage_path):
+                return None
+        except StorageError:
             return None
 
-        return path, document.filename
+        if isinstance(storage_service, LocalStorageService):
+            path = storage_service.resolve_local_path(document.storage_path)
+            if not path:
+                return None
+            await self._log_document_audit(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                event_type="document.downloaded",
+                metadata={"document_id": str(document.id), "filename": document.filename},
+            )
+            return path, document.filename
+
+        return None
+
+    async def open_download_stream(
+        self,
+        document_id: UUID,
+        tenant_id: UUID,
+        user_id: Optional[UUID] = None,
+    ) -> Optional[tuple[BinaryIO, str]]:
+        document = await self.doc_repo.get_by_id_tenant(document_id, tenant_id)
+        if not document:
+            return None
+
+        if user_id:
+            folder = None
+            if document.folder_id:
+                folder = await self.db.get(Folder, document.folder_id)
+            authorized = await self._authorize_document_access(user_id, document, folder)
+            if not authorized:
+                return None
+
+        try:
+            stream = await asyncio.to_thread(storage_service.open_file, document.storage_path)
+        except StorageError:
+            return None
+
+        await self._log_document_audit(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            event_type="document.downloaded",
+            metadata={"document_id": str(document.id), "filename": document.filename},
+        )
+
+        return stream, document.filename
 
     async def reprocess_document(
         self,
@@ -346,5 +472,11 @@ class DocumentService:
                 "acl_source": serialized_acl,
             },
             idempotency_key=idempotency_key,
+        )
+        await self._log_document_audit(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            event_type="document.reprocessed",
+            metadata={"document_id": str(document.id), "job_id": str(job.id)},
         )
         return job

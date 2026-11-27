@@ -4,7 +4,7 @@ from typing import Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import SYSTEM_TENANT_ID, get_current_user, get_db
@@ -222,18 +222,27 @@ async def download_document(
 ):
     tenant_id, user_id = _require_tenant_user(current_user)
     service = DocumentService(db)
-    result = await service.download_file(document_id, tenant_id, user_id=user_id)
+    result = await service.open_download_stream(document_id, tenant_id, user_id=user_id)
     if not result:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Document not found or file missing",
         )
 
-    file_path, filename = result
-    return FileResponse(
-        path=str(file_path),
-        filename=filename,
+    stream, filename = result
+    safe_filename = filename.replace('"', "").replace("\r", "").replace("\n", "")
+
+    def _iter_stream():
+        try:
+            while chunk := stream.read(8192):
+                yield chunk
+        finally:
+            stream.close()
+
+    return StreamingResponse(
+        _iter_stream(),
         media_type="application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="{safe_filename}"'},
     )
 
 

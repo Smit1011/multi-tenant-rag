@@ -41,8 +41,10 @@ class DocumentRepository:
         storage_path: str,
         sensitivity: int = 0,
         folder_id: Optional[UUID] = None,
+        document_id: Optional[UUID] = None,
     ) -> Document:
         document = Document(
+            id=document_id,
             tenant_id=tenant_id,
             folder_id=folder_id,
             title=title,
@@ -125,7 +127,7 @@ class DocumentRepository:
         self,
         tenant_id: UUID,
         skip: int = 0,
-        limit: int = 50,
+        limit: Optional[int] = 50,
         folder_id: Optional[UUID] = None,
         status: Optional[str] = None,
     ) -> tuple[list[Document], int]:
@@ -138,7 +140,9 @@ class DocumentRepository:
         if status:
             stmt = stmt.where(Document.status == status)
 
-        stmt = stmt.order_by(Document.created_at.desc()).offset(skip).limit(limit)
+        stmt = stmt.order_by(Document.created_at.desc())
+        if limit is not None:
+            stmt = stmt.offset(skip).limit(limit)
 
         count_stmt = select(func.count()).select_from(Document).where(
             Document.tenant_id == tenant_id,

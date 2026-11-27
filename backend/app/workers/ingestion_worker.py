@@ -4,6 +4,9 @@ import asyncio
 import logging
 import signal
 import sys
+import tempfile
+from contextlib import suppress
+from pathlib import Path
 from typing import Optional
 from uuid import UUID
 
@@ -21,6 +24,7 @@ from app.models.job import IngestionJob, JobStatus
 from app.models.tenant import Tenant, TenantStatus
 from app.repositories.document import IngestionJobRepository
 from app.services.policy import build_document_acl_metadata
+from app.services.storage import LocalStorageBackend, StorageBackend, storage_service
 
 settings = get_settings()
 
@@ -34,6 +38,40 @@ def signal_handler(signum, frame):
     global shutdown_requested
     logger.info(f"Received signal {signum}, shutting down gracefully...")
     shutdown_requested = True
+
+
+def prepare_document_for_rag(
+    storage_key: str,
+    backend: Optional[StorageBackend] = None,
+) -> tuple[str, Optional[Path]]:
+    """Resolve a local file path or materialize a remote object into a temporary file."""
+    active_backend = backend or storage_service
+    if isinstance(active_backend, LocalStorageBackend):
+        local_path = active_backend.resolve_local_path(storage_key)
+        return (str(local_path) if local_path is not None else storage_key), None
+
+    ext = Path(storage_key).suffix.lower()
+    tmp_path: Optional[Path] = None
+    stream = active_backend.open_file(storage_key)
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            suffix=ext,
+            prefix="rag_ingest_",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            while chunk := stream.read(8192):
+                tmp_file.write(chunk)
+        return str(tmp_path), tmp_path
+    except Exception:
+        if tmp_path is not None:
+            with suppress(Exception):
+                tmp_path.unlink(missing_ok=True)
+        raise
+    finally:
+        with suppress(Exception):
+            stream.close()
 
 
 async def process_job(db, job_id: UUID, tenant_id: Optional[UUID] = None) -> None:
@@ -81,14 +119,22 @@ async def process_job(db, job_id: UUID, tenant_id: Optional[UUID] = None) -> Non
 
         logger.info(f"Processing job {job_id} for document {job.document_id} (tenant {effective_tenant_id})")
 
-        chunks_result = await call_rag_handler(
-            document_id=str(job.document_id),
-            tenant_id=str(effective_tenant_id),
-            storage_path=storage_path,
-            mime_type=mime_type,
-            sensitivity=sensitivity,
-            acl_source=acl_source,
+        rag_file_path, cleanup_path = await asyncio.to_thread(
+            prepare_document_for_rag, storage_path
         )
+        try:
+            chunks_result = await call_rag_handler(
+                document_id=str(job.document_id),
+                tenant_id=str(effective_tenant_id),
+                storage_path=rag_file_path,
+                mime_type=mime_type,
+                sensitivity=sensitivity,
+                acl_source=acl_source,
+            )
+        finally:
+            if cleanup_path is not None:
+                with suppress(Exception):
+                    cleanup_path.unlink(missing_ok=True)
 
         await persist_chunks(
             db,
@@ -214,13 +260,15 @@ async def persist_chunks(
         )
         db.add(chunk)
 
-    embedding_meta = EmbeddingMeta(
-        model=chunks_result["embedding_model"],
-        dimension=2560,
-        metric="cosine",
-        precision="float32",
-    )
-    db.add(embedding_meta)
+    model_name = chunks_result["embedding_model"]
+    if await db.get(EmbeddingMeta, model_name) is None:
+        embedding_meta = EmbeddingMeta(
+            model=model_name,
+            dimension=2560,
+            metric="cosine",
+            precision="float32",
+        )
+        db.add(embedding_meta)
     await db.flush()
 
 

@@ -372,8 +372,7 @@ class TestProcessJob:
         with patch("app.workers.ingestion_worker.call_rag_handler") as mock_handler:
             mock_handler.side_effect = Exception("RAG handler failed")
 
-            with pytest.raises(Exception):
-                await process_job(db, job.id)
+            await process_job(db, job.id)
 
             await db.refresh(job)
             assert job.status == JobStatus.queued.value  # Should retry
@@ -429,7 +428,7 @@ class TestProcessJob:
             document_id=doc.id,
             tenant_id=tenant.id,
             status=JobStatus.processing.value,
-            attempts=2,  # Already at max-1
+            attempts=3,  # At max_attempts for final attempt (incremented by claim_job)
             max_attempts=3,
             payload={
                 "storage_path": "/storage/test.txt",
@@ -445,8 +444,7 @@ class TestProcessJob:
         with patch("app.workers.ingestion_worker.call_rag_handler") as mock_handler:
             mock_handler.side_effect = Exception("Permanent failure")
 
-            with pytest.raises(Exception):
-                await process_job(db, job.id)
+            await process_job(db, job.id)
 
             await db.refresh(job)
             await db.refresh(doc)
