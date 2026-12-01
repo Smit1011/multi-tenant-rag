@@ -24,6 +24,8 @@ async def log_audit_event(
     Must run inside the caller's transaction. The advisory lock serializes
     hash-chain appends for this tenant until that transaction completes.
     """
+    from app.services.audit_hashing import calculate_audit_hash
+
     await db.execute(
         text(
             """
@@ -56,8 +58,15 @@ async def log_audit_event(
     canonical_payload = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), default=str
     )
-    entry_hash = hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()
-
+    entry_hash = calculate_audit_hash(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        event_type=event_type,
+        request_id=request_id,
+        ip=ip,
+        metadata=metadata,
+        prev_hash=prev_hash,
+    )
     db.add(
         AuditLog(
             tenant_id=tenant_id,
@@ -65,7 +74,7 @@ async def log_audit_event(
             event_type=event_type,
             request_id=request_id,
             ip=ip,
-            metadata=metadata,
+            meta_data=metadata,
             prev_hash=prev_hash,
             entry_hash=entry_hash,
         )

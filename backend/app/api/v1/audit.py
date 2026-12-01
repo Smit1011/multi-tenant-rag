@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services.audit_hashing import calculate_audit_hash
 from app.api.deps import get_current_user, get_db
 from app.models.audit import AuditLog
 from app.schemas.audit import (
@@ -93,6 +94,96 @@ async def list_audit_events(
     )
 
 
+@router.get("/verify", response_model=AuditVerifyResponse)
+async def verify_audit_chain(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> AuditVerifyResponse:
+    """Verify the audit log hash chain integrity (admin only)."""
+    if current_user["roles"][0] not in ("owner", "admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only owners and admins can verify audit chain",
+        )
+
+    tenant_id = UUID(current_user["tenant_id"])
+
+    stmt = select(AuditLog).where(
+        AuditLog.tenant_id == tenant_id,
+    ).order_by(AuditLog.created_at.asc(),AuditLog.id.asc(),)
+
+    result = await db.execute(stmt)
+    events = result.scalars().all()
+
+    if not events:
+        return AuditVerifyResponse(
+            valid=True,
+            verified_count=0,
+            details="No events to verify",
+        )
+
+    prev_hash = None
+    valid = True
+    first_invalid = None
+
+    for i, event in enumerate(events):
+        # First verify that the previous hash link is correct
+        if event.prev_hash != prev_hash:
+            valid = False
+            first_invalid = event.id
+            break
+
+        # Recalculate the event hash using the shared helper
+        expected_hash = calculate_audit_hash(
+            tenant_id=event.tenant_id,
+            user_id=event.user_id,
+            event_type=event.event_type,
+            request_id=event.request_id,
+            ip=event.ip,
+            metadata=event.meta_data,
+            prev_hash=prev_hash,
+        )
+
+        if event.entry_hash != expected_hash:
+            valid = False
+            first_invalid = event.id
+            break
+
+        prev_hash = event.entry_hash
+
+    return AuditVerifyResponse(
+        valid=valid,
+        verified_count=len(events) if valid else i,
+        first_invalid_event_id=first_invalid,
+        details="Hash chain verified successfully" if valid else f"Hash chain broken at event {first_invalid}",
+    )
+
+
+
+@router.get("/alerts", response_model=AuditAlertListResponse)
+async def list_audit_alerts(
+    skip: int = 0,
+    limit: int = 50,
+    acknowledged: Optional[bool] = None,
+    severity: Optional[str] = None,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> AuditAlertListResponse:
+    """List security alerts (admin only)."""
+    if current_user["roles"][0] not in ("owner", "admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only owners and admins can view security alerts",
+        )
+
+    # This is a placeholder - in a full implementation, alerts would be a separate table
+    # For now, return empty list
+    return AuditAlertListResponse(
+        alerts=[],
+        total=0,
+    )
+
+
 @router.get("/{event_id}", response_model=AuditLogResponse)
 async def get_audit_event(
     event_id: UUID,
@@ -129,84 +220,4 @@ async def get_audit_event(
     )
 
 
-@router.get("/verify", response_model=AuditVerifyResponse)
-async def verify_audit_chain(
-    current_user: dict = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-) -> AuditVerifyResponse:
-    """Verify the audit log hash chain integrity (admin only)."""
-    if current_user["roles"][0] not in ("owner", "admin"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only owners and admins can verify audit chain",
-        )
 
-    tenant_id = UUID(current_user["tenant_id"])
-
-    stmt = select(AuditLog).where(
-        AuditLog.tenant_id == tenant_id,
-    ).order_by(AuditLog.created_at.asc())
-
-    result = await db.execute(stmt)
-    events = result.scalars().all()
-
-    if not events:
-        return AuditVerifyResponse(
-            valid=True,
-            verified_count=0,
-            details="No events to verify",
-        )
-
-    import hashlib
-    import json
-
-    prev_hash = None
-    valid = True
-    first_invalid = None
-
-    for i, event in enumerate(events):
-        data = f"{event.tenant_id}{event.user_id or ''}{event.event_type}{event.request_id}{event.ip or ''}{json.dumps(event.meta_data, sort_keys=True, default=str)}{prev_hash or ''}"
-        expected_hash = hashlib.sha256(data.encode()).hexdigest()
-
-        if event.entry_hash != expected_hash:
-            valid = False
-            first_invalid = event.id
-            break
-
-        if event.prev_hash != prev_hash:
-            valid = False
-            first_invalid = event.id
-            break
-
-        prev_hash = event.entry_hash
-
-    return AuditVerifyResponse(
-        valid=valid,
-        verified_count=len(events) if valid else i,
-        first_invalid_event_id=first_invalid,
-        details="Hash chain verified successfully" if valid else f"Hash chain broken at event {first_invalid}",
-    )
-
-
-@router.get("/alerts", response_model=AuditAlertListResponse)
-async def list_audit_alerts(
-    skip: int = 0,
-    limit: int = 50,
-    acknowledged: Optional[bool] = None,
-    severity: Optional[str] = None,
-    current_user: dict = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-) -> AuditAlertListResponse:
-    """List security alerts (admin only)."""
-    if current_user["roles"][0] not in ("owner", "admin"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only owners and admins can view security alerts",
-        )
-
-    # This is a placeholder - in a full implementation, alerts would be a separate table
-    # For now, return empty list
-    return AuditAlertListResponse(
-        alerts=[],
-        total=0,
-    )
