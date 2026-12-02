@@ -1,0 +1,274 @@
+from __future__ import annotations
+
+import streamlit as st
+
+from frontend.api_client import ApiClient, ApiError
+from frontend.config import config
+from frontend.state import RoleFlags
+
+
+def render_documents_view(client: ApiClient, flags: RoleFlags) -> None:
+    """Render document list, status polling, download, and admin upload/folders/ACL controls."""
+    if flags.is_superadmin:
+        st.warning("Superadmin cannot access tenant documents directly.")
+        return
+
+    st.header("Documents")
+
+    try:
+        folders_resp = client.list_folders(limit=100)
+        folders = folders_resp.get("folders", [])
+    except ApiError as exc:
+        st.error(f"Failed to load folders ({exc.status_code}): {exc.detail}")
+        folders = []
+
+    folder_map = {f["id"]: f"{f['name']} (L{f.get('sensitivity', 0)})" for f in folders}
+
+    if flags.is_tenant_admin:
+        with st.expander("Upload Document", expanded=False):
+            _render_upload_section(client, folders, folder_map)
+        with st.expander("Manage Folders", expanded=False):
+            _render_folder_management(client, folders, folder_map)
+
+    st.subheader("Document Library")
+    f1, f2, f3 = st.columns([2, 1, 1])
+    folder_options = ["all"] + [f["id"] for f in folders]
+    selected_folder = f1.selectbox(
+        "Folder",
+        options=folder_options,
+        format_func=lambda fid: "All Folders" if fid == "all" else folder_map.get(fid, fid),
+        key="doc_filter_folder",
+    )
+    selected_status = f2.selectbox(
+        "Status",
+        options=["all", "ready", "pending", "processing", "failed"],
+        key="doc_filter_status",
+    )
+    if f3.button("Refresh List", use_container_width=True):
+        st.rerun()
+
+    page_size = 20
+    page_num = int(st.session_state.get("doc_page", 0))
+    try:
+        docs_resp = client.list_documents(
+            skip=page_num * page_size,
+            limit=page_size,
+            folder_id=None if selected_folder == "all" else selected_folder,
+            status=selected_status,
+        )
+    except ApiError as exc:
+        st.error(f"Could not list documents ({exc.status_code}): {exc.detail}")
+        return
+
+    documents = docs_resp.get("documents", [])
+    total = docs_resp.get("total", 0)
+    st.caption(f"Showing {len(documents)} of {total} authorized document(s)")
+
+    p1, p2, _ = st.columns([1, 1, 4])
+    if p1.button("Previous", disabled=page_num <= 0):
+        st.session_state["doc_page"] = max(0, page_num - 1)
+        st.rerun()
+    if p2.button("Next", disabled=(page_num + 1) * page_size >= total):
+        st.session_state["doc_page"] = page_num + 1
+        st.rerun()
+
+    if not documents:
+        st.info("No authorized documents match the current filters.")
+        return
+
+    for doc in documents:
+        doc_id = doc["id"]
+        label = (
+            f"{doc['title']} (`{doc['filename']}`) — "
+            f"Status: **{doc['status']}** | Sensitivity: **L{doc['sensitivity']}**"
+        )
+        with st.expander(label, expanded=False):
+            c1, c2, c3 = st.columns(3)
+            c1.write(f"**MIME:** `{doc['mime_type']}`")
+            c2.write(f"**Size:** {doc['size_bytes']} bytes")
+            c3.write(f"**Folder:** {folder_map.get(doc.get('folder_id'), 'Root')}")
+
+            b1, b2 = st.columns(2)
+            if b1.button("Check Ingestion Status", key=f"status_{doc_id}"):
+                try:
+                    status_data = client.get_document_status(doc_id)
+                    st.json(status_data)
+                except ApiError as exc:
+                    st.error(f"Status check failed ({exc.status_code}): {exc.detail}")
+
+            if b2.button("Prepare Download", key=f"prep_dl_{doc_id}"):
+                try:
+                    content, dl_name = client.download_document(doc_id)
+                    st.session_state[f"dl_payload_{doc_id}"] = (content, dl_name)
+                except ApiError as exc:
+                    st.error(f"Download failed ({exc.status_code}): {exc.detail}")
+
+            dl_payload = st.session_state.get(f"dl_payload_{doc_id}")
+            if dl_payload:
+                content, dl_name = dl_payload
+                st.download_button(
+                    label=f"Save {dl_name}",
+                    data=content,
+                    file_name=dl_name,
+                    mime=doc.get("mime_type") or "application/octet-stream",
+                    key=f"save_dl_{doc_id}",
+                )
+
+            if flags.is_tenant_admin:
+                st.divider()
+                _render_admin_doc_controls(client, doc, folders, folder_map)
+
+
+def _render_upload_section(
+    client: ApiClient,
+    folders: list[dict],
+    folder_map: dict[str, str],
+) -> None:
+    folder_choices = [None] + [f["id"] for f in folders]
+    target_folder = st.selectbox(
+        "Target Folder (optional)",
+        options=folder_choices,
+        format_func=lambda fid: "Root (No Folder)" if fid is None else folder_map.get(fid, fid),
+        key="upload_folder_select",
+    )
+    uploaded = st.file_uploader(
+        "Choose file",
+        type=list(config.allowed_upload_types),
+        key="doc_uploader",
+    )
+    if st.button("Upload", type="primary", disabled=uploaded is None, key="upload_submit_btn"):
+        if uploaded is None:
+            return
+        raw_bytes = uploaded.getvalue()
+        if len(raw_bytes) > config.max_upload_bytes:
+            st.error(f"File exceeds maximum allowed size ({config.max_upload_bytes} bytes).")
+            return
+        try:
+            created = client.upload_document(
+                file_bytes=raw_bytes,
+                filename=uploaded.name,
+                mime_type=uploaded.type or "application/octet-stream",
+                folder_id=target_folder,
+            )
+            st.success(f"Uploaded `{created['filename']}` (status: `{created['status']}`).")
+            st.rerun()
+        except ApiError as exc:
+            st.error(f"Upload failed ({exc.status_code}): {exc.detail}")
+
+
+def _render_folder_management(
+    client: ApiClient,
+    folders: list[dict],
+    folder_map: dict[str, str],
+) -> None:
+    with st.form("create_folder_form"):
+        name = st.text_input("New Folder Name")
+        sensitivity = st.selectbox("Sensitivity Level", options=[0, 1, 2, 3], index=0)
+        parent_choices = [None] + [f["id"] for f in folders]
+        parent_id = st.selectbox(
+            "Parent Folder",
+            options=parent_choices,
+            format_func=lambda fid: "None (Root)" if fid is None else folder_map.get(fid, fid),
+        )
+        submitted = st.form_submit_button("Create Folder")
+    if submitted and name.strip():
+        try:
+            client.create_folder(name.strip(), parent_id=parent_id, sensitivity=int(sensitivity))
+            st.success("Folder created.")
+            st.rerun()
+        except ApiError as exc:
+            st.error(f"Create folder failed ({exc.status_code}): {exc.detail}")
+
+    if folders:
+        del_id = st.selectbox(
+            "Delete Folder",
+            options=[f["id"] for f in folders],
+            format_func=lambda fid: folder_map.get(fid, fid),
+            key="delete_folder_select",
+        )
+        if st.button("Delete Selected Folder", key="delete_folder_btn"):
+            try:
+                client.delete_folder(del_id)
+                st.success("Folder deleted.")
+                st.rerun()
+            except ApiError as exc:
+                st.error(f"Delete folder failed ({exc.status_code}): {exc.detail}")
+
+
+def _render_admin_doc_controls(
+    client: ApiClient,
+    doc: dict,
+    folders: list[dict],
+    folder_map: dict[str, str],
+) -> None:
+    doc_id = doc["id"]
+    with st.form(f"edit_doc_{doc_id}"):
+        new_title = st.text_input("Title", value=doc["title"])
+        new_sensitivity = st.selectbox(
+            "Sensitivity",
+            options=[0, 1, 2, 3],
+            index=int(doc.get("sensitivity", 0)),
+        )
+        folder_choices = [None] + [f["id"] for f in folders]
+        cur_folder = doc.get("folder_id")
+        cur_idx = folder_choices.index(cur_folder) if cur_folder in folder_choices else 0
+        new_folder = st.selectbox(
+            "Folder",
+            options=folder_choices,
+            index=cur_idx,
+            format_func=lambda fid: "Root" if fid is None else folder_map.get(fid, fid),
+        )
+        save_btn = st.form_submit_button("Save Metadata")
+    if save_btn:
+        try:
+            client.update_document(
+                doc_id,
+                title=new_title.strip(),
+                folder_id=new_folder or "",
+                sensitivity=int(new_sensitivity),
+            )
+            st.success("Document updated.")
+            st.rerun()
+        except ApiError as exc:
+            st.error(f"Update failed ({exc.status_code}): {exc.detail}")
+
+    a1, a2 = st.columns(2)
+    if a1.button("Reprocess Ingestion", key=f"reprocess_{doc_id}"):
+        try:
+            client.reprocess_document(doc_id)
+            st.success("Reprocess queued.")
+            st.rerun()
+        except ApiError as exc:
+            st.error(f"Reprocess failed ({exc.status_code}): {exc.detail}")
+
+    if a2.button("Delete Document", key=f"delete_{doc_id}"):
+        try:
+            client.delete_document(doc_id)
+            st.success("Document deleted.")
+            st.rerun()
+        except ApiError as exc:
+            st.error(f"Delete failed ({exc.status_code}): {exc.detail}")
+
+    st.markdown("**Document ACLs**")
+    try:
+        acl_resp = client.list_document_acl(doc_id)
+        entries = acl_resp.get("acl_entries", [])
+        if entries:
+            st.dataframe(entries, use_container_width=True, hide_index=True)
+        else:
+            st.caption("No explicit ACL entries (default-deny applies to non-admin members).")
+    except ApiError as exc:
+        st.error(f"Could not load ACLs ({exc.status_code}): {exc.detail}")
+
+    with st.form(f"add_acl_{doc_id}"):
+        p_type = st.selectbox("Principal Type", options=["user", "group"])
+        p_id = st.text_input("Principal UUID")
+        perm = st.selectbox("Permission", options=["allow", "deny"])
+        acl_submit = st.form_submit_button("Upsert ACL Entry")
+    if acl_submit and p_id.strip():
+        try:
+            client.upsert_document_acl(doc_id, p_type, p_id.strip(), perm)
+            st.success("ACL updated.")
+            st.rerun()
+        except ApiError as exc:
+            st.error(f"ACL update failed ({exc.status_code}): {exc.detail}")

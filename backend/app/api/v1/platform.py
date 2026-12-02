@@ -106,7 +106,7 @@ async def invite_tenant_admin(
     db.add(invite)
     await db.flush()
 
-    invite_url = f"{settings.frontend_url}/auth/invites/{raw_token}"
+    invite_url = f"{settings.frontend_url.rstrip('/')}/?invite_token={raw_token}"
     background_tasks.add_task(
         dispatch_invite_email_task,
         invite_id=invite.id,
@@ -167,7 +167,7 @@ async def resend_tenant_admin_invite(
     invite.email_last_error = None
     await db.flush()
 
-    invite_url = f"{settings.frontend_url}/auth/invites/{raw_token}"
+    invite_url = f"{settings.frontend_url.rstrip('/')}/?invite_token={raw_token}"
     background_tasks.add_task(
         dispatch_invite_email_task,
         invite_id=invite.id,

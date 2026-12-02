@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 import pytest_asyncio
@@ -22,6 +23,7 @@ from app.core.security import hash_password
 # Get test database URL from environment
 from app.core.config import get_settings
 from app.db.safety import require_test_database
+from app.db.session import clear_tenant_context, set_tenant_context
 
 settings = get_settings()
 
@@ -45,9 +47,11 @@ test_engine = create_async_engine(
 
 
 async def _create_tenant(db, name: str):
-    tenant = Tenant(id=uuid4(), name=name, slug=f"{name.lower().replace(' ', '-')}-{uuid4().hex[:8]}", status="active")
+    tenant_id = uuid4()
+    await set_tenant_context(db, tenant_id)
+    tenant = Tenant(id=tenant_id, name=name, slug=f"{name.lower().replace(' ', '-')}-{uuid4().hex[:8]}", status="active")
     db.add(tenant)
-    await db.commit()
+    await db.flush()
     await db.refresh(tenant)
     return tenant
 
@@ -56,9 +60,10 @@ async def _create_user(db, tenant, email_prefix: str):
     user = User(id=uuid4(), email=f"{email_prefix}-{uuid4().hex[:8]}@example.com", password_hash=hash_password("Pass@123"), is_active=True)
     db.add(user)
     await db.flush()
+    await set_tenant_context(db, tenant.id)
     member = TenantMember(id=uuid4(), tenant_id=tenant.id, user_id=user.id, role=MemberRole.member, clearance=1, status=MemberStatus.active)
     db.add(member)
-    await db.commit()
+    await db.flush()
     await db.refresh(user)
     return user
 
@@ -102,9 +107,10 @@ class TestRLSTenantIsolation:
             status=DocumentStatus.ready.value,
         )
         db.add(doc)
-        await db.commit()
+        await db.flush()
 
-        # NO context set
+        # NO context set (explicitly clear transaction-local context within savepoint session)
+        await clear_tenant_context(db)
         result = await db.execute(select(Document).where(Document.tenant_id == tenant_a.id))
         docs = result.scalars().all()
         assert len(docs) == 0
@@ -237,7 +243,7 @@ class TestRLSCrossTableIsolation:
 
         await db.execute(text(f"SET LOCAL app.tenant_id = '{tenant_a.id}'"))
         invite = Invite(id=uuid4(), tenant_id=tenant_a.id, token_hash="h",
-                        expires_at=asyncio.get_event_loop().time()+3600, created_by=user_a.id, role="member")
+                        expires_at=datetime.now(timezone.utc) + timedelta(hours=1), created_by=user_a.id, role="member")
         db.add(invite)
         await db.commit()
 
@@ -277,7 +283,7 @@ class TestRLSCrossTableIsolation:
         await db.execute(text(f"SET LOCAL app.tenant_id = '{tenant_a.id}'"))
         token = RefreshToken(id=uuid4(), user_id=user_a.id, tenant_id=tenant_a.id,
                              token_hash="h", family_id=uuid4(),
-                             expires_at=asyncio.get_event_loop().time()+3600)
+                             expires_at=datetime.now(timezone.utc) + timedelta(hours=1))
         db.add(token)
         await db.commit()
 
@@ -287,43 +293,33 @@ class TestRLSCrossTableIsolation:
 
 
 class TestRLSContextLifecycle:
-    """Test tenant context lifecycle - cleared on commit/rollback."""
+    """Test tenant context lifecycle - cleared on real commit/rollback."""
 
-    async def test_context_cleared_after_commit(self, db):
-        tenant_a = await _create_tenant(db, "Tenant A")
-        user_a = await _create_user(db, tenant_a, "usera")
+    async def test_context_cleared_after_commit(self):
+        async with test_engine.connect() as conn:
+            tx1 = await conn.begin()
+            await conn.execute(text(f"SET LOCAL app.tenant_id = '{uuid4()}'"))
+            await tx1.commit()
 
-        await db.execute(text(f"SET LOCAL app.tenant_id = '{tenant_a.id}'"))
-        doc = Document(
-            id=uuid4(), tenant_id=tenant_a.id, title="Doc", filename="doc.txt",
-            mime_type="text/plain", size_bytes=100, sha256="x" * 64,
-            storage_path="/x", sensitivity=0, owner_id=user_a.id,
-            status=DocumentStatus.ready.value,
-        )
-        db.add(doc)
-        await db.commit()
+            tx2 = await conn.begin()
+            ctx = (await conn.execute(text("SELECT current_setting('app.tenant_id', true)"))).scalar()
+            assert not ctx
+            result = await conn.execute(select(Document))
+            assert len(result.scalars().all()) == 0
+            await tx2.rollback()
 
-        # Context cleared - no rows
-        result = await db.execute(select(Document).where(Document.tenant_id == tenant_a.id))
-        assert len(result.scalars().all()) == 0
+    async def test_context_cleared_after_rollback(self):
+        async with test_engine.connect() as conn:
+            tx1 = await conn.begin()
+            await conn.execute(text(f"SET LOCAL app.tenant_id = '{uuid4()}'"))
+            await tx1.rollback()
 
-    async def test_context_cleared_after_rollback(self, db):
-        tenant_a = await _create_tenant(db, "Tenant A")
-        user_a = await _create_user(db, tenant_a, "usera")
-
-        await db.execute(text(f"SET LOCAL app.tenant_id = '{tenant_a.id}'"))
-        doc = Document(
-            id=uuid4(), tenant_id=tenant_a.id, title="Doc", filename="doc.txt",
-            mime_type="text/plain", size_bytes=100, sha256="x" * 64,
-            storage_path="/x", sensitivity=0, owner_id=user_a.id,
-            status=DocumentStatus.ready.value,
-        )
-        db.add(doc)
-        await db.rollback()
-
-        # Context cleared - no rows
-        result = await db.execute(select(Document).where(Document.tenant_id == tenant_a.id))
-        assert len(result.scalars().all()) == 0
+            tx2 = await conn.begin()
+            ctx = (await conn.execute(text("SELECT current_setting('app.tenant_id', true)"))).scalar()
+            assert not ctx
+            result = await conn.execute(select(Document))
+            assert len(result.scalars().all()) == 0
+            await tx2.rollback()
 
 @pytest_asyncio.fixture(scope="module", autouse=True)
 async def dispose_test_engine():

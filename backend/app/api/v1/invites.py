@@ -136,7 +136,7 @@ async def create_invite(
 
     # Dispatch email asynchronously via BackgroundTasks so SMTP errors never roll back invite
     if request.email:
-        invite_url = f"{settings.frontend_url}/auth/invites/{raw_token}"
+        invite_url = f"{settings.frontend_url.rstrip('/')}/?invite_token={raw_token}"
         background_tasks.add_task(
             dispatch_invite_email_task,
             invite_id=invite.id,
@@ -242,7 +242,7 @@ async def resend_invite(
     )
     await db.flush()
 
-    invite_url = f"{settings.frontend_url}/auth/invites/{raw_token}"
+    invite_url = f"{settings.frontend_url.rstrip('/')}/?invite_token={raw_token}"
     background_tasks.add_task(
         dispatch_invite_email_task,
         invite_id=invite.id,
@@ -292,6 +292,16 @@ async def preview_invite(
     token: str,
     db: AsyncSession = Depends(get_db),
 ) -> InvitePreviewResponse:
+    from app.db.session import platform_session_factory
+
+    if isinstance(db, AsyncSession) and platform_session_factory is not None:
+        async with platform_session_factory() as p_db:
+            async with p_db.begin():
+                return await _preview_invite_impl(p_db, token)
+    return await _preview_invite_impl(db, token)
+
+
+async def _preview_invite_impl(db: AsyncSession, token: str) -> InvitePreviewResponse:
     from app.models.invite import InviteType
 
     invite_repo = InviteRepository(db)
@@ -382,6 +392,44 @@ async def accept_invite(
     accept_request: InviteAcceptRequest,
     db: AsyncSession = Depends(get_db),
 ) -> dict:
+    from app.db.session import platform_session_factory, set_tenant_context
+
+    if isinstance(db, AsyncSession) and platform_session_factory is not None:
+        async with platform_session_factory() as p_db:
+            async with p_db.begin():
+                result, tenant_id, user_id, audit_meta = await _accept_invite_impl(
+                    p_db, accept_request
+                )
+        if not db.in_transaction():
+            await db.begin()
+        await set_tenant_context(db, tenant_id)
+        await audit_log(
+            db=db,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            event_type="invite.accept",
+            request_id=uuid4(),
+            ip=None,
+            metadata=audit_meta,
+        )
+        return result
+
+    result, tenant_id, user_id, audit_meta = await _accept_invite_impl(db, accept_request)
+    await audit_log(
+        db=db,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        event_type="invite.accept",
+        request_id=uuid4(),
+        ip=None,
+        metadata=audit_meta,
+    )
+    return result
+
+
+async def _accept_invite_impl(
+    db: AsyncSession, accept_request: InviteAcceptRequest
+) -> tuple[dict, UUID, UUID, dict]:
     from app.repositories.user import UserRepository, TenantMemberRepository, RefreshTokenRepository, TenantRepository
     from app.core.security import create_access_token, create_refresh_token, hash_password
     from app.models.invite import InviteType
@@ -547,25 +595,21 @@ async def accept_invite(
     expires_at = datetime.now(timezone.utc) + timedelta(days=settings.refresh_token_expire_days)
     await refresh_repo.create(user.id, tenant_id, refresh_hash, family_id, expires_at)
 
-        # Audit log: invite accept
-    await audit_log(
-        db=db,
-        tenant_id=tenant_id,
-        user_id=user.id,
-        event_type="invite.accept",
-        request_id=uuid4(),
-        ip=None,
-        metadata={
-            "invite_id": str(invite.id),
-            "invite_type": invite.invite_type.value,
-            "role": invite.role,
-            **({"group_id": joined_group_id} if joined_group_id else {}),
-        },
-    )
-
-    return {
-        "access_token": access_token,
-        "refresh_token": refresh_token,
-        "token_type": "bearer",
-        "expires_in": settings.access_token_expire_minutes * 60,
+    audit_meta = {
+        "invite_id": str(invite.id),
+        "invite_type": invite.invite_type.value,
+        "role": invite.role,
+        **({"group_id": joined_group_id} if joined_group_id else {}),
     }
+
+    return (
+        {
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "token_type": "bearer",
+            "expires_in": settings.access_token_expire_minutes * 60,
+        },
+        tenant_id,
+        user.id,
+        audit_meta,
+    )

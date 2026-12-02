@@ -1,0 +1,269 @@
+from __future__ import annotations
+
+import streamlit as st
+
+from frontend.api_client import ApiClient, ApiError
+from frontend.state import ME_KEY, RoleFlags
+
+
+def render_admin_view(client: ApiClient, flags: RoleFlags) -> None:
+    """Render tenant administration (members, groups, invites, audit)."""
+    if not flags.is_tenant_admin:
+        st.error("Only tenant owners and admins can access Administration.")
+        return
+
+    st.header("Tenant Administration")
+    tabs = st.tabs(["Members", "Groups", "Invites", "Audit & Integrity"])
+
+    with tabs[0]:
+        _render_members_tab(client)
+    with tabs[1]:
+        _render_groups_tab(client)
+    with tabs[2]:
+        _render_invites_tab(client)
+    with tabs[3]:
+        _render_audit_tab(client)
+
+
+def _render_members_tab(client: ApiClient) -> None:
+    try:
+        resp = client.list_members(limit=100)
+        members = resp.get("members", [])
+    except ApiError as exc:
+        st.error(f"Failed to load members ({exc.status_code}): {exc.detail}")
+        return
+
+    if not members:
+        st.info("No members found.")
+        return
+
+    st.dataframe(members, use_container_width=True, hide_index=True)
+
+    user_options = [m["user_id"] for m in members]
+    label_map = {
+        m["user_id"]: (
+            f"{m.get('email') or m.get('user_email') or m['user_id']} "
+            f"({m.get('role', 'member')}, L{m.get('clearance', 1)})"
+        )
+        for m in members
+    }
+    selected_uid = st.selectbox(
+        "Select Member",
+        options=user_options,
+        format_func=lambda uid: label_map.get(uid, uid),
+        key="admin_member_select",
+    )
+    selected_member = next(m for m in members if m["user_id"] == selected_uid)
+
+    with st.form("update_member_form"):
+        role = st.selectbox(
+            "Role",
+            options=["member", "admin", "owner"],
+            index=["member", "admin", "owner"].index(selected_member["role"])
+            if selected_member["role"] in ("member", "admin", "owner")
+            else 0,
+        )
+        clearance = st.selectbox(
+            "Clearance Level",
+            options=[0, 1, 2, 3],
+            index=int(selected_member.get("clearance", 1)),
+        )
+        status = st.selectbox(
+            "Status",
+            options=["active", "inactive", "pending"],
+            index=["active", "inactive", "pending"].index(selected_member["status"])
+            if selected_member["status"] in ("active", "inactive", "pending")
+            else 0,
+        )
+        submitted = st.form_submit_button("Update Member", type="primary")
+
+    if submitted:
+        try:
+            client.update_member(selected_uid, role=role, clearance=int(clearance), status=status)
+            st.success("Member updated.")
+            st.rerun()
+        except ApiError as exc:
+            st.error(f"Update failed ({exc.status_code}): {exc.detail}")
+
+    if st.button("Remove Selected Member", key="remove_member_btn"):
+        try:
+            client.remove_member(selected_uid)
+            st.success("Member removed.")
+            st.rerun()
+        except ApiError as exc:
+            st.error(f"Remove failed ({exc.status_code}): {exc.detail}")
+
+
+def _render_groups_tab(client: ApiClient) -> None:
+    with st.form("create_group_form"):
+        g_name = st.text_input("New Group Name")
+        g_desc = st.text_input("Description (optional)")
+        if st.form_submit_button("Create Group") and g_name.strip():
+            try:
+                client.create_group(g_name.strip(), description=g_desc.strip() or None)
+                st.success("Group created.")
+                st.rerun()
+            except ApiError as exc:
+                st.error(f"Create group failed ({exc.status_code}): {exc.detail}")
+
+    try:
+        groups = client.list_groups(limit=100).get("groups", [])
+    except ApiError as exc:
+        st.error(f"Failed to load groups ({exc.status_code}): {exc.detail}")
+        return
+
+    if not groups:
+        st.info("No groups created yet.")
+        return
+
+    group_map = {g["id"]: g["name"] for g in groups}
+    selected_gid = st.selectbox(
+        "Manage Group",
+        options=[g["id"] for g in groups],
+        format_func=lambda gid: group_map.get(gid, gid),
+        key="admin_group_select",
+    )
+
+    try:
+        gm_resp = client.list_group_members(selected_gid)
+        gm_list = gm_resp.get("members", [])
+        if gm_list:
+            st.dataframe(gm_list, use_container_width=True, hide_index=True)
+        else:
+            st.caption("No members in this group.")
+    except ApiError as exc:
+        st.error(f"Could not load group members ({exc.status_code}): {exc.detail}")
+
+    c1, c2 = st.columns(2)
+    with c1:
+        add_uid = st.text_input("Add User UUID to Group", key="add_gm_uid")
+        if st.button("Add to Group", key="add_gm_btn") and add_uid.strip():
+            try:
+                client.add_group_member(selected_gid, add_uid.strip())
+                st.success("User added to group.")
+                st.rerun()
+            except ApiError as exc:
+                st.error(f"Add failed ({exc.status_code}): {exc.detail}")
+    with c2:
+        rem_uid = st.text_input("Remove User UUID from Group", key="rem_gm_uid")
+        if st.button("Remove from Group", key="rem_gm_btn") and rem_uid.strip():
+            try:
+                client.remove_group_member(selected_gid, rem_uid.strip())
+                st.success("User removed from group.")
+                st.rerun()
+            except ApiError as exc:
+                st.error(f"Remove failed ({exc.status_code}): {exc.detail}")
+
+    if st.button("Delete Selected Group", key="delete_group_btn"):
+        try:
+            client.delete_group(selected_gid)
+            st.success("Group deleted.")
+            st.rerun()
+        except ApiError as exc:
+            st.error(f"Delete group failed ({exc.status_code}): {exc.detail}")
+
+
+def _render_invites_tab(client: ApiClient) -> None:
+    me = st.session_state.get(ME_KEY) or {}
+    tenant_id = me.get("tenant_id")
+    if not tenant_id:
+        st.error("Missing active tenant ID.")
+        return
+
+    with st.form("create_invite_form"):
+        email = st.text_input("Invitee Email", placeholder="member@example.com")
+        role = st.selectbox("Role", options=["member", "admin", "owner"], index=0)
+        max_uses = st.number_input("Max Uses", min_value=1, max_value=100, value=1)
+        expires_hours = st.number_input("Expires In (hours)", min_value=1, max_value=8760, value=72)
+        submitted = st.form_submit_button("Create Invite", type="primary")
+    if submitted:
+        if not email.strip():
+            st.error("Invitee email is required.")
+            return
+        try:
+            created = client.create_invite(
+                tenant_id,
+                email=email.strip(),
+                role=role,
+                max_uses=int(max_uses),
+                expires_in_hours=int(expires_hours),
+            )
+            st.success(f"Invite `{created['id']}` sent to `{email.strip()}`.")
+            st.rerun()
+        except ApiError as exc:
+            st.error(f"Create invite failed ({exc.status_code}): {exc.detail}")
+
+    try:
+        invites = client.list_invites(tenant_id, limit=100).get("invites", [])
+    except ApiError as exc:
+        st.error(f"Failed to load invites ({exc.status_code}): {exc.detail}")
+        return
+
+    if not invites:
+        st.info("No invites found.")
+        return
+
+    st.dataframe(invites, use_container_width=True, hide_index=True)
+
+    inv_labels = {
+        i["id"]: f"{i.get('email') or 'Open link'} ({i['role']}, {i['status']})"
+        for i in invites
+    }
+    inv_id = st.selectbox(
+        "Select Invite",
+        options=[i["id"] for i in invites],
+        format_func=lambda iid: inv_labels.get(iid, iid),
+        key="admin_invite_select",
+    )
+    b1, b2 = st.columns(2)
+    if b1.button("Resend Invite", key="resend_inv_btn"):
+        try:
+            client.resend_invite(tenant_id, inv_id)
+            st.success("Invite resent.")
+            st.rerun()
+        except ApiError as exc:
+            st.error(f"Resend failed ({exc.status_code}): {exc.detail}")
+    if b2.button("Revoke Invite", key="revoke_inv_btn"):
+        try:
+            client.revoke_invite(tenant_id, inv_id)
+            st.success("Invite revoked.")
+            st.rerun()
+        except ApiError as exc:
+            st.error(f"Revoke failed ({exc.status_code}): {exc.detail}")
+
+
+def _render_audit_tab(client: ApiClient) -> None:
+    v1, v2 = st.columns([1, 3])
+    if v1.button("Verify Hash Chain", type="primary", key="verify_audit_btn"):
+        try:
+            st.session_state["last_audit_verify"] = client.verify_audit_chain()
+        except ApiError as exc:
+            st.error(f"Audit verification failed ({exc.status_code}): {exc.detail}")
+
+    verify_res = st.session_state.get("last_audit_verify")
+    if verify_res is None:
+        v2.info("Audit integrity: **Unverified** — click *Verify Hash Chain* to check.")
+    elif verify_res.get("valid"):
+        v2.success(
+            f"Hash chain valid ({verify_res.get('verified_count', 0)} events verified): "
+            f"{verify_res.get('details', '')}"
+        )
+    else:
+        v2.error(
+            f"Hash chain BROKEN at event `{verify_res.get('first_invalid_event_id')}`: "
+            f"{verify_res.get('details', '')}"
+        )
+
+    st.divider()
+    event_filter = st.text_input("Filter by Event Type (optional)", placeholder="e.g. user.login")
+    try:
+        audit_resp = client.list_audit_logs(limit=50, event_type=event_filter.strip() or None)
+        events = audit_resp.get("events", [])
+        total_events = audit_resp.get("total", len(events))
+        st.caption(f"Showing {len(events)} of {total_events} audit event(s)")
+        if events:
+            st.dataframe(events, use_container_width=True, hide_index=True)
+        else:
+            st.info("No audit events match the filter.")
+    except ApiError as exc:
+        st.error(f"Failed to load audit logs ({exc.status_code}): {exc.detail}")

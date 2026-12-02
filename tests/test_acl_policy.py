@@ -22,6 +22,7 @@ from app.models.group import Group, GroupMember
 from app.services.identity import IdentityContext
 from app.services.policy import PolicyEvaluator, evaluate_document_access, evaluate_chunk_access
 from app.core.security import hash_password
+from app.db.session import set_tenant_context
 
 
 class TestSensitivityMatrix:
@@ -125,24 +126,29 @@ class TestTenantIsolation:
 
     @pytest.fixture
     async def two_tenants_with_users(self, db: AsyncSession):
-        tenant_a = Tenant(id=uuid4(), name="Tenant A", slug="tenant-a", status="active")
-        tenant_b = Tenant(id=uuid4(), name="Tenant B", slug="tenant-b", status="active")
-        db.add_all([tenant_a, tenant_b])
-        await db.flush()
-
         user_a = User(id=uuid4(), email="usera@example.com", password_hash=hash_password("Pass@123"), is_active=True)
         user_b = User(id=uuid4(), email="userb@example.com", password_hash=hash_password("Pass@123"), is_active=True)
         db.add_all([user_a, user_b])
         await db.flush()
 
-        member_a = TenantMember(id=uuid4(), tenant_id=tenant_a.id, user_id=user_a.id, role=MemberRole.member, clearance=1, status=MemberStatus.active)
-        member_b = TenantMember(id=uuid4(), tenant_id=tenant_b.id, user_id=user_b.id, role=MemberRole.member, clearance=1, status=MemberStatus.active)
-        db.add_all([member_a, member_b])
+        tenant_a = Tenant(id=uuid4(), name="Tenant A", slug="tenant-a", status="active")
+        await set_tenant_context(db, tenant_a.id)
+        db.add(tenant_a)
         await db.flush()
 
+        member_a = TenantMember(id=uuid4(), tenant_id=tenant_a.id, user_id=user_a.id, role=MemberRole.member, clearance=1, status=MemberStatus.active)
         doc_a = Document(id=uuid4(), tenant_id=tenant_a.id, title="Doc A", filename="a.txt", mime_type="text/plain", size_bytes=100, sha256="a" * 64, storage_path="/a", sensitivity=0, owner_id=user_a.id, status=DocumentStatus.ready.value)
+        db.add_all([member_a, doc_a])
+        await db.flush()
+
+        tenant_b = Tenant(id=uuid4(), name="Tenant B", slug="tenant-b", status="active")
+        await set_tenant_context(db, tenant_b.id)
+        db.add(tenant_b)
+        await db.flush()
+
+        member_b = TenantMember(id=uuid4(), tenant_id=tenant_b.id, user_id=user_b.id, role=MemberRole.member, clearance=1, status=MemberStatus.active)
         doc_b = Document(id=uuid4(), tenant_id=tenant_b.id, title="Doc B", filename="b.txt", mime_type="text/plain", size_bytes=100, sha256="b" * 64, storage_path="/b", sensitivity=0, owner_id=user_b.id, status=DocumentStatus.ready.value)
-        db.add_all([doc_a, doc_b])
+        db.add_all([member_b, doc_b])
         await db.flush()
 
         return tenant_a, tenant_b, user_a, user_b, doc_a, doc_b
@@ -224,6 +230,7 @@ class TestTenantIsolation:
     async def test_user_with_two_tenant_memberships(self, db: AsyncSession, two_tenants_with_users):
         tenant_a, tenant_b, user_a, user_b, doc_a, doc_b = two_tenants_with_users
 
+        await set_tenant_context(db, tenant_a.id)
         member_a2 = TenantMember(id=uuid4(), tenant_id=tenant_a.id, user_id=user_b.id, role=MemberRole.member, clearance=1, status=MemberStatus.active)
         db.add(member_a2)
         await db.flush()
@@ -575,7 +582,6 @@ class TestDefaultDeny:
             result = await evaluator.evaluate_document_access(identity, doc)
             assert result.allowed is False
             assert result.applicable_rule == "membership_inactive"
-        assert result.applicable_rule == "default_deny"
 
 
 class TestRevocation:
@@ -883,6 +889,7 @@ class TestFolderSensitivityInheritance:
         user_id, user, folder1, folder2, doc = setup_folder_hierarchy
 
         other_tenant = Tenant(id=uuid4(), name="Other", slug="other", status="active")
+        await set_tenant_context(db, other_tenant.id)
         db.add(other_tenant)
         await db.flush()
 
@@ -890,6 +897,7 @@ class TestFolderSensitivityInheritance:
         db.add(cross_folder)
         await db.flush()
 
+        await set_tenant_context(db, tenant.id)
         doc.folder_id = cross_folder.id
         await db.flush()
 

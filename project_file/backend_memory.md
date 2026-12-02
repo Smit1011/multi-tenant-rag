@@ -206,10 +206,14 @@ project_file/    backend_memory.md (this file)
 - B3 COMPLETE: upload + storage, document APIs, durable jobs (`FOR UPDATE SKIP LOCKED`), worker skeleton, retries.
 - B4 COMPLETE: PostgreSQL RLS & `FORCE ROW LEVEL SECURITY` verified (46 policies on 12 tenant-scoped tables, fail-closed `app.current_tenant_id()`, NULL-tenant invites restricted to `rag_platform`); `db/safety.py` & `alembic/env.py` test-DB guards (`multi_tenant_rag_test`); `platform_engine` / `platform_session_factory` (`rag_platform`); transaction-local `set_tenant_context` ordering; ACL/policy engine (`PolicyEvaluator`: deny-overrides-allow, default-deny, tenant isolation, active membership, ancestor folder sensitivity inheritance, clearance checks, deterministic role/group matching, owner/admin cannot override explicit deny); `acl_version` + cache invalidation; `RetrievalService` pre-rerank/pre-LLM ACL filtering + post-retrieval TOCTOU recheck; and all 80 issues (Sections A–G in `resources/issues.md`) completed and verified via unit tests and live pgAdmin RLS checks.
 - B5 COMPLETE / HARDENED: append-only hash-chained audit logging (`document.uploaded`, `document.updated`, `document.downloaded`, `document.reprocessed`, `document.deleted`, `document.acl_updated`, `document.acl_deleted`, `token.reuse_detected`, `user.password_changed`, `user.password_reset_confirmed`), admin-only document/folder/ACL endpoints, ACL-filtered `list_documents` pagination & batch folder lookup, pure ASGI `RequestIdMiddleware` + `SlowAPIASGIMiddleware` (resolving `asyncpg` cleanup race), `pwdlib` Argon2id alignment, 15-min access tokens, rotating hashed refresh tokens, production config startup validation, tenant-scoped worker with `rolsuper`/`rolbypassrls` guard, safe retries, chunk metadata inheritance, cascading soft-delete cleanup, **invite email delivery & workflow hardening** (`b5a1c2d3e4f5`), and **Stage 1–2.2 Cloudflare R2 storage abstraction** (`STORAGE_PROVIDER=local` active default, `R2StorageBackend` + `migrate_local_to_r2.py` ready).
-- Database targets:
-  - `multi_tenant_rag` (damaged dev DB on `192.168.2.231:5432`): **DO NOT touch** until explicit backup + recovery.
-  - `multi_tenant_rag_recovery_test` (at `2003f85dee3f`): **PRESERVE, read-only.**
+- Database targets (`192.168.2.231:5432`, PostgreSQL `14.24`):
+  - `multi_tenant_rag_candidate` (at `b5a1c2d3e4f5`): **Intended new main database** (not yet cut over; DSN switch requires readiness checks + explicit user approval).
+    - Hardening completed in pgAdmin: revoked `PUBLIC` `CONNECT`/`TEMP` (granted `CONNECT` only to `rag_app`, `rag_migrate`, `rag_platform`; `rag_test` has no `CONNECT`); revoked all on `alembic_version` from `rag_app`/`rag_platform`; revoked all public table/sequence grants from `rag_test` and cleared default privileges (`postgres`→`rag_app`, `rag_migrate`→`rag_test`); revoked all on `audit_log` from `rag_platform` and `UPDATE/DELETE/TRUNCATE` on `audit_log` from `rag_app`/`rag_test`.
+    - Schema/runtime verified: 16 tables owned by `rag_migrate`, 46 RLS policies across 12 tenant-scoped tables (`FORCE ROW LEVEL SECURITY`), `plpgsql` + `vector`, `chunks.embedding` `vector(2560)` (no vector index yet — colleague's retrieval/indexing scope), `embedding_meta` (`Qwen3-Embedding-4B`, 2560, cosine, float32). Runtime `rag_app` check confirmed `row_security_active` = `true` and `COUNT(*)` = `0` on `documents`/`chunks` with NULL tenant context (fail-closed). `tenants` is currently empty (no positive/cross-tenant data in candidate; do not insert test data without explicit approval).
+    - Remaining readiness before cutover: RLS + pool-leakage integration tests on `multi_tenant_rag_test`, disposable migration reproducibility check, backend smoke/security tests, worker DB role check, backup/recovery rehearsal, and explicit cutover approval.
   - `multi_tenant_rag_test` (at `b5a1c2d3e4f5`): **ONLY approved test/migration target** (enforced by `db/safety.py`, `alembic/env.py`, and `tests/conftest.py`).
+  - `multi_tenant_rag` (damaged legacy DB): **DO NOT touch/modify.**
+  - `multi_tenant_rag_recovery_test` (at `2003f85dee3f`): **PRESERVE, read-only.**
 - Verification status:
   - Live PostgreSQL (`multi_tenant_rag_test` with `rag_test` + `TEST_DATABASE_PLATFORM_URL` as `rag_platform`): `../.venv/bin/pytest ../tests/test_invites.py ../tests/test_platform.py ../tests/test_invite_email_workflow.py -v --tb=short -x` → **53 passed, 1 warning in 7.94s**.
   - Unit suites (storage, mocked R2, worker prep/cleanup, migration utility, connection cleanup, document service B5 unit tests with `--noconftest`): **72 passed in 2.11s**.
@@ -289,14 +293,11 @@ python -m pytest tests/ --cov=app --cov-report=term-missing
 
 ### Database incident guardrails
 
-- Current known development target: database `multi_tenant_rag`, host `192.168.2.231`, port `5432`.
-- Treat this target as protected production-like development data. Tests and reset scripts must never drop or recreate its schema.
-- Back up the database before any recovery attempt. Preserve the backup separately and verify that it can be read.
-- `alembic_version` alone does not prove that application tables exist. A head revision marker with missing tables is a schema/revision mismatch.
-- Do not use `alembic stamp` to conceal the mismatch. Do not blindly run `alembic upgrade head`; if the revision is already at head, Alembic may do nothing.
-- Rehearse schema recovery on a disposable database using the actual migration chain. Compare expected tables, indexes, constraints, extensions, RLS flags, policies, and grants before proposing a development-database recovery.
-- Never run `drop_all()`, `create_all()` after a destructive drop, `DROP SCHEMA ... CASCADE`, `TRUNCATE`, reset scripts, or destructive migrations against the protected development database.
-- Require explicit user approval before any command that changes the protected development database, PostgreSQL roles/grants, or migration revision state.
+- Protected targets on `192.168.2.231:5432`: `multi_tenant_rag_candidate` (intended new main DB) and `multi_tenant_rag` (damaged legacy DB, do not modify). Preserve `multi_tenant_rag_recovery_test` as read-only.
+- Tests, reset scripts, `drop_all()`, destructive `create_all()`, `DROP SCHEMA ... CASCADE`, `TRUNCATE`, and destructive migrations must never run against `multi_tenant_rag_candidate` or `multi_tenant_rag`. Use `multi_tenant_rag_test` for integration tests after verifying test safety.
+- Back up before any recovery/cutover attempt, preserve backups separately, and verify readability.
+- `alembic_version` alone does not prove that application tables exist. Do not use `alembic stamp` to conceal mismatches; rehearse migrations on a disposable DB first.
+- The user executes SQL in pgAdmin; never claim a DB change was performed unless the user confirms it. Require explicit user approval before changing `multi_tenant_rag_candidate` state, roles/grants, migration revisions, or switching the application DSN to `multi_tenant_rag_candidate`.
 
 ### Known destructive or high-risk code locations (inspect before execution)
 

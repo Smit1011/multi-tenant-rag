@@ -7,7 +7,7 @@ from app.api.v1 import platform, platform_stats
 def test_platform_routes_depend_on_platform_db():
     """Verify that all platform endpoints use get_platform_db instead of get_db."""
     all_platform_routes = list(platform.router.routes) + list(platform_stats.router.routes)
-    assert len(all_platform_routes) == 7, f"Expected 7 platform routes, found {len(all_platform_routes)}"
+    assert len(all_platform_routes) == 8, f"Expected 8 platform routes, found {len(all_platform_routes)}"
 
     for route in all_platform_routes:
         dependant = getattr(route, "dependant", None)
