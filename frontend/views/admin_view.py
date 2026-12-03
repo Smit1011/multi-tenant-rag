@@ -25,6 +25,13 @@ def render_admin_view(client: ApiClient, flags: RoleFlags) -> None:
         _render_audit_tab(client)
 
 
+def _format_member_label(m: dict) -> str:
+    name = m.get("full_name") or m.get("email") or m.get("user_email") or m["user_id"]
+    email = m.get("email") or m.get("user_email")
+    identity = f"{name} ({email})" if email and name != email else name
+    return f"{identity} — {m.get('role', 'member')}, L{m.get('clearance', 1)}"
+
+
 def _render_members_tab(client: ApiClient) -> None:
     try:
         resp = client.list_members(limit=100)
@@ -37,16 +44,21 @@ def _render_members_tab(client: ApiClient) -> None:
         st.info("No members found.")
         return
 
-    st.dataframe(members, use_container_width=True, hide_index=True)
+    display_rows = [
+        {
+            "full_name": m.get("full_name") or "—",
+            "email": m.get("email") or "—",
+            "role": m.get("role"),
+            "clearance": m.get("clearance"),
+            "status": m.get("status"),
+            "joined_at": m.get("joined_at"),
+        }
+        for m in members
+    ]
+    st.dataframe(display_rows, use_container_width=True, hide_index=True)
 
     user_options = [m["user_id"] for m in members]
-    label_map = {
-        m["user_id"]: (
-            f"{m.get('email') or m.get('user_email') or m['user_id']} "
-            f"({m.get('role', 'member')}, L{m.get('clearance', 1)})"
-        )
-        for m in members
-    }
+    label_map = {m["user_id"]: _format_member_label(m) for m in members}
     selected_uid = st.selectbox(
         "Select Member",
         options=user_options,
@@ -56,13 +68,10 @@ def _render_members_tab(client: ApiClient) -> None:
     selected_member = next(m for m in members if m["user_id"] == selected_uid)
 
     with st.form("update_member_form"):
-        role = st.selectbox(
-            "Role",
-            options=["member", "admin", "owner"],
-            index=["member", "admin", "owner"].index(selected_member["role"])
-            if selected_member["role"] in ("member", "admin", "owner")
-            else 0,
-        )
+        role_options = ["member", "owner"]
+        current_role = selected_member.get("role", "member")
+        role_idx = role_options.index(current_role) if current_role in role_options else 1
+        role = st.selectbox("Role", options=role_options, index=role_idx)
         clearance = st.selectbox(
             "Clearance Level",
             options=[0, 1, 2, 3],
@@ -172,7 +181,7 @@ def _render_invites_tab(client: ApiClient) -> None:
 
     with st.form("create_invite_form"):
         email = st.text_input("Invitee Email", placeholder="member@example.com")
-        role = st.selectbox("Role", options=["member", "admin", "owner"], index=0)
+        role = st.selectbox("Role", options=["member", "owner"], index=0)
         max_uses = st.number_input("Max Uses", min_value=1, max_value=100, value=1)
         expires_hours = st.number_input("Expires In (hours)", min_value=1, max_value=8760, value=72)
         submitted = st.form_submit_button("Create Invite", type="primary")

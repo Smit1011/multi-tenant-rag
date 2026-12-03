@@ -134,7 +134,13 @@ async def create_invite(
         },
     )
 
-    # Dispatch email asynchronously via BackgroundTasks so SMTP errors never roll back invite
+    response_obj = _invite_to_response(invite)
+    tenant_name = tenant.name
+    if isinstance(db, AsyncSession) and db.in_transaction():
+        await db.commit()
+
+    # Dispatch email asynchronously via BackgroundTasks after commit so the
+    # transaction-level advisory lock is released before the background session runs.
     if request.email:
         invite_url = f"{settings.frontend_url.rstrip('/')}/?invite_token={raw_token}"
         background_tasks.add_task(
@@ -142,14 +148,14 @@ async def create_invite(
             invite_id=invite.id,
             tenant_id=tenant_id,
             to=request.email,
-            tenant_name=tenant.name,
+            tenant_name=tenant_name,
             invite_url=invite_url,
             role=request.role,
             expires_at=expires_at.isoformat(),
             actor_id=actor_id,
         )
 
-    return _invite_to_response(invite)
+    return response_obj
 
 
 @router.get("/{tenant_id}/invites", response_model=InviteListResponse)
@@ -242,20 +248,25 @@ async def resend_invite(
     )
     await db.flush()
 
+    response_obj = _invite_to_response(invite)
+    tenant_name = tenant.name
+    if isinstance(db, AsyncSession) and db.in_transaction():
+        await db.commit()
+
     invite_url = f"{settings.frontend_url.rstrip('/')}/?invite_token={raw_token}"
     background_tasks.add_task(
         dispatch_invite_email_task,
         invite_id=invite.id,
         tenant_id=tenant_id,
         to=invite.email,
-        tenant_name=tenant.name,
+        tenant_name=tenant_name,
         invite_url=invite_url,
         role=invite.role,
         expires_at=invite.expires_at.isoformat(),
         actor_id=actor_id,
     )
 
-    return _invite_to_response(invite)
+    return response_obj
 
 
 @router.delete("/{tenant_id}/invites/{invite_id}", status_code=status.HTTP_204_NO_CONTENT)

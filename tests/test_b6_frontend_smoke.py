@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import io
+import json
 import os
 import sys
 import threading
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -17,6 +20,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from frontend.api_client import ApiClient, ApiError  # noqa: E402
+from frontend.bulk_import import bulk_import_zip, parse_acl_map  # noqa: E402
 from frontend.state import AUTH_KEY, get_role_flags, init_session  # noqa: E402
 
 
@@ -283,6 +287,59 @@ class TestApiClientAndState:
 
         client.change_password("OldPass@123", "NewPass@123")
         assert AUTH_KEY not in session
+
+    def test_bulk_import_zip_creates_folders_and_sets_sensitivity(self):
+        session: dict = {}
+        init_session(session)
+        session[AUTH_KEY] = {
+            "access_token": _make_jwt(roles=["owner"]),
+            "refresh_token": "refresh-1",
+            "expires_at": time.time() + 900,
+            "roles": ("owner",),
+        }
+
+        acl_raw = json.dumps(
+            {
+                "marketing/devsecops2.md": {"sensitivity": 3},
+                "hr_people/onboarding-buddies.md": {"sensitivity": 0},
+            }
+        ).encode("utf-8")
+        acl_map = parse_acl_map(acl_raw)
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("root_folder/marketing/devsecops2.md", b"# Secret")
+            zf.writestr("hr_people/onboarding-buddies.md", b"# Public")
+
+        created_folders: list[str] = []
+        updated_sensitivities: list[tuple[str, int]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST" and request.url.path == "/folders":
+                body = json.loads(request.content)
+                created_folders.append(body["name"])
+                return httpx.Response(
+                    201,
+                    json={"id": f"folder-{body['name']}", "name": body["name"], "sensitivity": 0},
+                )
+            if request.method == "POST" and request.url.path == "/documents":
+                return httpx.Response(
+                    201,
+                    json={"id": "doc-1", "filename": "f.md", "sensitivity": 0, "status": "pending"},
+                )
+            if request.method == "PATCH" and request.url.path == "/documents/doc-1":
+                body = json.loads(request.content)
+                updated_sensitivities.append((request.url.path, body["sensitivity"]))
+                return httpx.Response(200, json={"id": "doc-1", "sensitivity": body["sensitivity"]})
+            return httpx.Response(404)
+
+        client = ApiClient(session, transport=httpx.MockTransport(handler))
+        res = bulk_import_zip(client, buf.getvalue(), acl_map, existing_folders=[])
+
+        assert res.uploaded == 2
+        assert res.failed == 0
+        assert created_folders == ["marketing", "hr_people"]
+        assert updated_sensitivities == [("/documents/doc-1", 3)]
 
 
 @pytest.mark.skipif(os.getenv("RUN_E2E") != "1", reason="Set RUN_E2E=1 to run live API smoke tests")

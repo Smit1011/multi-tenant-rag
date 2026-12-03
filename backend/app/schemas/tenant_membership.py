@@ -17,6 +17,8 @@ class TenantMemberResponse(BaseModel):
     id: UUID
     tenant_id: UUID
     user_id: UUID
+    email: Optional[str] = None
+    full_name: Optional[str] = None
     role: str
     clearance: int
     status: str

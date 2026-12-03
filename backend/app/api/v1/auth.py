@@ -182,6 +182,9 @@ async def login(
     await refresh_repo.create(user.id, tenant_id, refresh_hash, family_id, expires_at)
 
     # Audit log: user login
+    from app.db.session import set_tenant_context
+    await set_tenant_context(db, tenant_id)
+
     await audit_log(
         db=db,
         tenant_id=tenant_id,
@@ -373,6 +376,9 @@ async def refresh(
     await refresh_repo.create(user.id, tenant_id, refresh_hash, family_id, expires_at)
 
     # Audit log: token refresh
+    from app.db.session import set_tenant_context
+    await set_tenant_context(db, tenant_id)
+
     await audit_log(
         db=db,
         tenant_id=tenant_id,
@@ -644,6 +650,9 @@ async def confirm_password_reset(
     if not db.in_transaction():
         await db.begin()
 
+    from app.db.session import set_tenant_context
+    await set_tenant_context(db, SYSTEM_TENANT_ID)
+
     user.password_hash = hash_password(request.password)
     await reset_repo.mark_used(reset_token)
 
@@ -711,6 +720,9 @@ async def change_password(
         tenant_id = UUID(tenant_id_str) if tenant_id_str else SYSTEM_TENANT_ID
     except (ValueError, TypeError):
         tenant_id = SYSTEM_TENANT_ID
+
+    from app.db.session import set_tenant_context
+    await set_tenant_context(db, tenant_id)
 
     await audit_log(
         db=db,

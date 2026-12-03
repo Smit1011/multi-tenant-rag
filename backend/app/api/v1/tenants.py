@@ -88,13 +88,15 @@ async def list_members(
                 id=member.id,
                 tenant_id=member.tenant_id,
                 user_id=member.user_id,
+                email=user.email,
+                full_name=user.full_name,
                 role=member.role.value if hasattr(member.role, 'value') else member.role,
                 clearance=member.clearance,
                 status=member.status.value if hasattr(member.status, 'value') else member.status,
                 joined_at=member.joined_at,
                 deleted_at=member.deleted_at,
             )
-            for member, _ in members
+            for member, user in members
         ],
         total=total,
     )

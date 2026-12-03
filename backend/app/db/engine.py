@@ -8,12 +8,18 @@ from app.db.safety import validate_app_database_role
 settings = get_settings()
 validate_app_database_role(settings.database_url)
 
+_DEFAULT_SERVER_SETTINGS = {
+    "idle_in_transaction_session_timeout": "30000",
+    "lock_timeout": "10000",
+}
+
 engine: AsyncEngine = create_async_engine(
     settings.database_url,
     echo=settings.database_echo,
     pool_pre_ping=True,
     pool_size=5,
     max_overflow=10,
+    connect_args={"server_settings": _DEFAULT_SERVER_SETTINGS},
 )
 
 platform_engine: AsyncEngine | None = (
@@ -23,6 +29,7 @@ platform_engine: AsyncEngine | None = (
         pool_pre_ping=True,
         pool_size=2,
         max_overflow=5,
+        connect_args={"server_settings": _DEFAULT_SERVER_SETTINGS},
     )
     if settings.database_platform_url
     else None

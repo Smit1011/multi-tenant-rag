@@ -3,6 +3,7 @@ from __future__ import annotations
 import streamlit as st
 
 from frontend.api_client import ApiClient, ApiError
+from frontend.bulk_import import bulk_import_zip, parse_acl_map
 from frontend.config import config
 from frontend.state import RoleFlags
 
@@ -27,6 +28,8 @@ def render_documents_view(client: ApiClient, flags: RoleFlags) -> None:
     if flags.is_tenant_admin:
         with st.expander("Upload Document", expanded=False):
             _render_upload_section(client, folders, folder_map)
+        with st.expander("Bulk Import (ZIP + documents_acl_map.json)", expanded=False):
+            _render_bulk_import_section(client, folders)
         with st.expander("Manage Folders", expanded=False):
             _render_folder_management(client, folders, folder_map)
 
@@ -154,6 +157,57 @@ def _render_upload_section(
             st.rerun()
         except ApiError as exc:
             st.error(f"Upload failed ({exc.status_code}): {exc.detail}")
+
+
+def _render_bulk_import_section(client: ApiClient, folders: list[dict]) -> None:
+    st.caption(
+        "Upload a `.zip` of your root folder (containing department subfolders) together with "
+        "`documents_acl_map.json`. Each file is placed in its department folder with the "
+        "sensitivity level from the JSON."
+    )
+    zip_file = st.file_uploader("Root Folder (.zip)", type=["zip"], key="bulk_zip_uploader")
+    acl_json = st.file_uploader(
+        "documents_acl_map.json",
+        type=["json"],
+        key="bulk_acl_json_uploader",
+    )
+
+    if st.button(
+        "Import Folder & Apply Sensitivities",
+        type="primary",
+        disabled=zip_file is None or acl_json is None,
+        key="bulk_import_submit_btn",
+    ):
+        if zip_file is None or acl_json is None:
+            return
+        try:
+            acl_map = parse_acl_map(acl_json.getvalue())
+        except Exception as exc:
+            st.error(f"Invalid documents_acl_map.json: {exc}")
+            return
+
+        progress_bar = st.progress(0, text="Starting bulk import...")
+
+        def _on_progress(current: int, total: int, rel_path: str) -> None:
+            pct = int((current / max(total, 1)) * 100)
+            progress_bar.progress(pct, text=f"Importing ({current}/{total}): {rel_path}")
+
+        res = bulk_import_zip(
+            client=client,
+            zip_bytes=zip_file.getvalue(),
+            acl_map=acl_map,
+            existing_folders=folders,
+            progress_cb=_on_progress,
+        )
+        progress_bar.empty()
+        st.success(
+            f"Bulk import finished — Uploaded: **{res.uploaded}**, "
+            f"Skipped: **{res.skipped}**, Failed: **{res.failed}**."
+        )
+        if res.errors:
+            with st.expander(f"Import warnings / errors ({len(res.errors)})", expanded=False):
+                for err in res.errors[:50]:
+                    st.write(f"- {err}")
 
 
 def _render_folder_management(
