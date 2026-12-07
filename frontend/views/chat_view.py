@@ -14,7 +14,7 @@ def render_chat_view(client: ApiClient, flags: RoleFlags) -> None:
 
     h1, h2 = st.columns([4, 1])
     h1.header("RAG Chat")
-    if h2.button("New Conversation", use_container_width=True):
+    if h2.button("New Conversation", width="stretch"):
         st.session_state["chat_messages"] = []
         st.session_state.pop("conversation_id", None)
         st.rerun()

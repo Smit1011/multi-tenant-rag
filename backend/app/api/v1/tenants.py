@@ -79,6 +79,21 @@ async def list_members(
     result = await db.execute(stmt)
     members = result.all()
 
+    from app.models.group import Group, GroupMember
+    dept_stmt = (
+        select(GroupMember.user_id, Group.name)
+        .join(Group, GroupMember.group_id == Group.id)
+        .where(
+            GroupMember.tenant_id == tenant_id,
+            Group.deleted_at.is_(None),
+        )
+        .order_by(Group.name.asc())
+    )
+    dept_rows = (await db.execute(dept_stmt)).all()
+    dept_by_user: dict[UUID, str] = {}
+    for uid, gname in dept_rows:
+        dept_by_user[uid] = f"{dept_by_user[uid]}, {gname}" if uid in dept_by_user else gname
+
     count_result = await db.execute(count_stmt)
     total = count_result.scalar_one()
 
@@ -90,6 +105,7 @@ async def list_members(
                 user_id=member.user_id,
                 email=user.email,
                 full_name=user.full_name,
+                department=dept_by_user.get(member.user_id),
                 role=member.role.value if hasattr(member.role, 'value') else member.role,
                 clearance=member.clearance,
                 status=member.status.value if hasattr(member.status, 'value') else member.status,

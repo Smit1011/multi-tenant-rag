@@ -40,6 +40,8 @@ class GroupMemberResponse(BaseModel):
     group_id: UUID
     user_id: UUID
     tenant_id: UUID
+    full_name: Optional[str] = None
+    email: Optional[str] = None
     created_at: datetime
 
 

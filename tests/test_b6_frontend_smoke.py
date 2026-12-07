@@ -288,7 +288,7 @@ class TestApiClientAndState:
         client.change_password("OldPass@123", "NewPass@123")
         assert AUTH_KEY not in session
 
-    def test_bulk_import_zip_creates_folders_and_sets_sensitivity(self):
+    def test_bulk_import_zip_creates_departments_and_option_b_acls(self):
         session: dict = {}
         init_session(session)
         session[AUTH_KEY] = {
@@ -312,9 +312,13 @@ class TestApiClientAndState:
             zf.writestr("hr_people/onboarding-buddies.md", b"# Public")
 
         created_folders: list[str] = []
+        created_depts: list[str] = []
         updated_sensitivities: list[tuple[str, int]] = []
+        acls_put: list[tuple[str, str, str, str]] = []
+        doc_counter = 0
 
         def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal doc_counter
             if request.method == "POST" and request.url.path == "/folders":
                 body = json.loads(request.content)
                 created_folders.append(body["name"])
@@ -322,24 +326,91 @@ class TestApiClientAndState:
                     201,
                     json={"id": f"folder-{body['name']}", "name": body["name"], "sensitivity": 0},
                 )
-            if request.method == "POST" and request.url.path == "/documents":
+            if request.method == "POST" and request.url.path == "/groups":
+                body = json.loads(request.content)
+                created_depts.append(body["name"])
                 return httpx.Response(
                     201,
-                    json={"id": "doc-1", "filename": "f.md", "sensitivity": 0, "status": "pending"},
+                    json={"id": f"dept-{body['name']}", "name": body["name"]},
                 )
-            if request.method == "PATCH" and request.url.path == "/documents/doc-1":
+            if request.method == "POST" and request.url.path == "/documents":
+                doc_counter += 1
+                return httpx.Response(
+                    201,
+                    json={
+                        "id": f"doc-{doc_counter}",
+                        "filename": "f.md",
+                        "sensitivity": 0,
+                        "status": "pending",
+                    },
+                )
+            if request.method == "PATCH" and request.url.path.startswith("/documents/"):
                 body = json.loads(request.content)
                 updated_sensitivities.append((request.url.path, body["sensitivity"]))
                 return httpx.Response(200, json={"id": "doc-1", "sensitivity": body["sensitivity"]})
+            if request.method == "PUT" and request.url.path.endswith("/acl"):
+                body = json.loads(request.content)
+                acls_put.append(
+                    (
+                        request.url.path,
+                        body["principal_type"],
+                        body["principal_id"],
+                        body["permission"],
+                    )
+                )
+                return httpx.Response(200, json={"id": "acl-1"})
             return httpx.Response(404)
 
         client = ApiClient(session, transport=httpx.MockTransport(handler))
-        res = bulk_import_zip(client, buf.getvalue(), acl_map, existing_folders=[])
+        res = bulk_import_zip(
+            client,
+            buf.getvalue(),
+            acl_map,
+            existing_folders=[],
+            existing_groups=[],
+        )
 
         assert res.uploaded == 2
         assert res.failed == 0
+        assert res.folders_created == 2
+        assert res.departments_created == 2
         assert created_folders == ["marketing", "hr_people"]
+        assert created_depts == ["marketing", "hr_people"]
         assert updated_sensitivities == [("/documents/doc-1", 3)]
+        # Option B: doc-1 (L3 marketing) -> marketing only; doc-2 (L0) -> all departments
+        assert ("/documents/doc-1/acl", "group", "dept-marketing", "allow") in acls_put
+        assert ("/documents/doc-1/acl", "group", "dept-hr_people", "allow") not in acls_put
+        assert ("/documents/doc-2/acl", "group", "dept-marketing", "allow") in acls_put
+        assert ("/documents/doc-2/acl", "group", "dept-hr_people", "allow") in acls_put
+
+    def test_create_invite_sends_department_group_id(self):
+        session: dict = {}
+        init_session(session)
+        session[AUTH_KEY] = {
+            "access_token": _make_jwt(roles=["owner"]),
+            "refresh_token": "refresh-1",
+            "expires_at": time.time() + 900,
+            "roles": ("owner",),
+        }
+        sent_bodies: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST" and request.url.path == "/tenants/t-1/invites":
+                sent_bodies.append(json.loads(request.content))
+                return httpx.Response(201, json={"id": "inv-1"})
+            return httpx.Response(404)
+
+        client = ApiClient(session, transport=httpx.MockTransport(handler))
+        client.create_invite("t-1", email="m@example.com", role="member", group_id="dept-marketing")
+        assert sent_bodies == [
+            {
+                "email": "m@example.com",
+                "role": "member",
+                "group_id": "dept-marketing",
+                "max_uses": 1,
+                "expires_in_hours": 72,
+            }
+        ]
 
 
 @pytest.mark.skipif(os.getenv("RUN_E2E") != "1", reason="Set RUN_E2E=1 to run live API smoke tests")

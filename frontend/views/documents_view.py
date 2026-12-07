@@ -25,9 +25,21 @@ def render_documents_view(client: ApiClient, flags: RoleFlags) -> None:
 
     folder_map = {f["id"]: f"{f['name']} (L{f.get('sensitivity', 0)})" for f in folders}
 
+    groups: list[dict] = []
+    members: list[dict] = []
+    if flags.is_tenant_admin:
+        try:
+            groups = client.list_groups(limit=100).get("groups", [])
+        except ApiError:
+            groups = []
+        try:
+            members = client.list_members(limit=100).get("members", [])
+        except ApiError:
+            members = []
+
     if flags.is_tenant_admin:
         with st.expander("Upload Document", expanded=False):
-            _render_upload_section(client, folders, folder_map)
+            _render_upload_section(client, folders, folder_map, groups)
         with st.expander("Bulk Import (ZIP + documents_acl_map.json)", expanded=False):
             _render_bulk_import_section(client, folders)
         with st.expander("Manage Folders", expanded=False):
@@ -47,7 +59,7 @@ def render_documents_view(client: ApiClient, flags: RoleFlags) -> None:
         options=["all", "ready", "pending", "processing", "failed"],
         key="doc_filter_status",
     )
-    if f3.button("Refresh List", use_container_width=True):
+    if f3.button("Refresh List", width="stretch"):
         st.rerun()
 
     page_size = 20
@@ -119,13 +131,14 @@ def render_documents_view(client: ApiClient, flags: RoleFlags) -> None:
 
             if flags.is_tenant_admin:
                 st.divider()
-                _render_admin_doc_controls(client, doc, folders, folder_map)
+                _render_admin_doc_controls(client, doc, folders, folder_map, groups, members)
 
 
 def _render_upload_section(
     client: ApiClient,
     folders: list[dict],
     folder_map: dict[str, str],
+    groups: list[dict],
 ) -> None:
     folder_choices = [None] + [f["id"] for f in folders]
     target_folder = st.selectbox(
@@ -133,6 +146,22 @@ def _render_upload_section(
         options=folder_choices,
         format_func=lambda fid: "Root (No Folder)" if fid is None else folder_map.get(fid, fid),
         key="upload_folder_select",
+    )
+    group_map = {g["id"]: g["name"] for g in groups}
+    allowed_depts = st.multiselect(
+        "Allowed Departments (ACL)",
+        options=[g["id"] for g in groups],
+        format_func=lambda gid: group_map.get(gid, gid),
+        help=(
+            "Members in selected departments (with sufficient clearance) "
+            "will be able to access this document."
+        ),
+        key="upload_allowed_depts",
+    )
+    auto_match_dept = st.checkbox(
+        "Auto-allow department matching selected folder name",
+        value=True,
+        key="upload_auto_match_dept",
     )
     uploaded = st.file_uploader(
         "Choose file",
@@ -153,17 +182,45 @@ def _render_upload_section(
                 mime_type=uploaded.type or "application/octet-stream",
                 folder_id=target_folder,
             )
-            st.success(f"Uploaded `{created['filename']}` (status: `{created['status']}`).")
-            st.rerun()
         except ApiError as exc:
             st.error(f"Upload failed ({exc.status_code}): {exc.detail}")
+            return
+
+        target_group_ids = list(dict.fromkeys(allowed_depts))
+        if auto_match_dept and target_folder:
+            folder_obj = next((f for f in folders if f["id"] == target_folder), None)
+            if folder_obj:
+                fname_lower = folder_obj["name"].strip().lower()
+                for g in groups:
+                    if g["name"].strip().lower() == fname_lower and g["id"] not in target_group_ids:
+                        target_group_ids.append(g["id"])
+
+        acl_ok = 0
+        acl_errors: list[str] = []
+        for gid in target_group_ids:
+            try:
+                client.upsert_document_acl(created["id"], "group", gid, "allow")
+                acl_ok += 1
+            except ApiError as exc:
+                acl_errors.append(f"{group_map.get(gid, gid)}: {exc.detail}")
+
+        if acl_errors:
+            st.warning(
+                f"Uploaded `{created['filename']}`, but some ACLs failed: {'; '.join(acl_errors)}"
+            )
+        else:
+            acl_note = f", allowed departments: {acl_ok}" if acl_ok else ""
+            st.success(
+                f"Uploaded `{created['filename']}` (status: `{created['status']}`{acl_note})."
+            )
+        st.rerun()
 
 
 def _render_bulk_import_section(client: ApiClient, folders: list[dict]) -> None:
     st.caption(
         "Upload a `.zip` of your root folder (containing department subfolders) together with "
-        "`documents_acl_map.json`. Each file is placed in its department folder with the "
-        "sensitivity level from the JSON."
+        "`documents_acl_map.json`. Departments, folders, sensitivities, and access rules are "
+        "configured automatically (Level 0 shared across departments; Level 1–3 department-only)."
     )
     zip_file = st.file_uploader("Root Folder (.zip)", type=["zip"], key="bulk_zip_uploader")
     acl_json = st.file_uploader(
@@ -186,6 +243,11 @@ def _render_bulk_import_section(client: ApiClient, folders: list[dict]) -> None:
             st.error(f"Invalid documents_acl_map.json: {exc}")
             return
 
+        try:
+            existing_groups = client.list_groups(limit=100).get("groups", [])
+        except ApiError:
+            existing_groups = []
+
         progress_bar = st.progress(0, text="Starting bulk import...")
 
         def _on_progress(current: int, total: int, rel_path: str) -> None:
@@ -197,15 +259,18 @@ def _render_bulk_import_section(client: ApiClient, folders: list[dict]) -> None:
             zip_bytes=zip_file.getvalue(),
             acl_map=acl_map,
             existing_folders=folders,
+            existing_groups=existing_groups,
             progress_cb=_on_progress,
         )
         progress_bar.empty()
         st.success(
             f"Bulk import finished — Uploaded: **{res.uploaded}**, "
+            f"Departments created: **{res.departments_created}**, "
+            f"ACLs applied: **{res.acls_applied}**, "
             f"Skipped: **{res.skipped}**, Failed: **{res.failed}**."
         )
         if res.errors:
-            with st.expander(f"Import warnings / errors ({len(res.errors)})", expanded=False):
+            with st.expander(f"Import warnings / errors ({len(res.errors)})", expanded=True):
                 for err in res.errors[:50]:
                     st.write(f"- {err}")
 
@@ -249,11 +314,21 @@ def _render_folder_management(
                 st.error(f"Delete folder failed ({exc.status_code}): {exc.detail}")
 
 
+def _format_member_option(member: dict) -> str:
+    name = (member.get("full_name") or "").strip()
+    email = (member.get("email") or "").strip()
+    if name and email:
+        return f"{name} ({email})"
+    return email or name or member.get("user_id", "")
+
+
 def _render_admin_doc_controls(
     client: ApiClient,
     doc: dict,
     folders: list[dict],
     folder_map: dict[str, str],
+    groups: list[dict],
+    members: list[dict],
 ) -> None:
     doc_id = doc["id"]
     with st.form(f"edit_doc_{doc_id}"):
@@ -308,20 +383,43 @@ def _render_admin_doc_controls(
         acl_resp = client.list_document_acl(doc_id)
         entries = acl_resp.get("acl_entries", [])
         if entries:
-            st.dataframe(entries, use_container_width=True, hide_index=True)
+            st.dataframe(entries, width="stretch", hide_index=True)
         else:
             st.caption("No explicit ACL entries (default-deny applies to non-admin members).")
     except ApiError as exc:
         st.error(f"Could not load ACLs ({exc.status_code}): {exc.detail}")
 
-    with st.form(f"add_acl_{doc_id}"):
-        p_type = st.selectbox("Principal Type", options=["user", "group"])
-        p_id = st.text_input("Principal UUID")
-        perm = st.selectbox("Permission", options=["allow", "deny"])
-        acl_submit = st.form_submit_button("Upsert ACL Entry")
-    if acl_submit and p_id.strip():
+    group_map = {g["id"]: g["name"] for g in groups}
+    member_map = {m["user_id"]: _format_member_option(m) for m in members}
+
+    p_type_label = st.selectbox(
+        "Principal Type",
+        options=["department", "user"],
+        key=f"acl_ptype_{doc_id}",
+    )
+    p_type = "group" if p_type_label == "department" else "user"
+
+    if p_type == "group" and groups:
+        p_id = st.selectbox(
+            "Department",
+            options=[g["id"] for g in groups],
+            format_func=lambda gid: group_map.get(gid, gid),
+            key=f"acl_dept_{doc_id}",
+        )
+    elif p_type == "user" and members:
+        p_id = st.selectbox(
+            "Member",
+            options=[m["user_id"] for m in members],
+            format_func=lambda uid: member_map.get(uid, uid),
+            key=f"acl_user_{doc_id}",
+        )
+    else:
+        p_id = st.text_input("Principal UUID", key=f"acl_uuid_{doc_id}")
+
+    perm = st.selectbox("Permission", options=["allow", "deny"], key=f"acl_perm_{doc_id}")
+    if st.button("Upsert ACL Entry", key=f"acl_submit_{doc_id}") and str(p_id).strip():
         try:
-            client.upsert_document_acl(doc_id, p_type, p_id.strip(), perm)
+            client.upsert_document_acl(doc_id, p_type, str(p_id).strip(), perm)
             st.success("ACL updated.")
             st.rerun()
         except ApiError as exc:

@@ -236,8 +236,8 @@ async def delete_folder(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> None:
-    """Delete a folder (soft delete, admin only)."""
-    tenant_id, _ = _require_tenant_admin(current_user)
+    """Delete a folder, its child folders, and all documents inside them (admin only)."""
+    tenant_id, actor_id = _require_tenant_admin(current_user)
     folder = await db.get(Folder, folder_id)
 
     if not folder or folder.tenant_id != tenant_id or folder.deleted_at is not None:
@@ -247,5 +247,32 @@ async def delete_folder(
         )
 
     from datetime import datetime, timezone
-    folder.deleted_at = datetime.now(timezone.utc)
+
+    from app.models.document import Document
+    from app.services.document import DocumentService
+
+    # Collect target folder and any active nested subfolders
+    sub_stmt = select(Folder).where(
+        Folder.tenant_id == tenant_id,
+        Folder.deleted_at.is_(None),
+        Folder.path.like(f"{folder.path}/%"),
+    )
+    subfolders = list((await db.execute(sub_stmt)).scalars().all())
+    target_folders = [folder, *subfolders]
+    target_folder_ids = [f.id for f in target_folders]
+
+    # Soft-delete all active documents inside those folders (and schedule storage cleanup)
+    docs_stmt = select(Document).where(
+        Document.tenant_id == tenant_id,
+        Document.folder_id.in_(target_folder_ids),
+        Document.deleted_at.is_(None),
+    )
+    docs = list((await db.execute(docs_stmt)).scalars().all())
+    doc_service = DocumentService(db)
+    for doc in docs:
+        await doc_service.delete_document(doc.id, tenant_id, user_id=actor_id)
+
+    now = datetime.now(timezone.utc)
+    for f in target_folders:
+        f.deleted_at = now
     await db.flush()

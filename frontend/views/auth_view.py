@@ -30,7 +30,7 @@ def _render_invite_registration_page(client: ApiClient, token: str) -> None:
     """Dedicated invite-link registration page without exposing the raw token."""
     h1, h2 = st.columns([4, 1])
     h1.title("Accept Invitation")
-    if h2.button("Back to Sign In", use_container_width=True):
+    if h2.button("Back to Sign In", width="stretch"):
         st.session_state.pop(INVITE_TOKEN_KEY, None)
         st.session_state.pop("invite_preview_data", None)
         st.rerun()
@@ -54,8 +54,8 @@ def _render_invite_registration_page(client: ApiClient, token: str) -> None:
     c3.text_input("Assigned Role", value=preview.get("role", ""), disabled=True)
     if preview.get("email"):
         c4.text_input("Invited Email", value=preview["email"], disabled=True)
-    elif preview.get("group_name"):
-        c4.text_input("Group", value=preview["group_name"], disabled=True)
+    if preview.get("group_name"):
+        st.text_input("Department", value=preview["group_name"], disabled=True)
 
     with st.form("accept_invite_registration_form"):
         full_name = st.text_input("Full Name", placeholder="Enter your full name")
@@ -64,7 +64,7 @@ def _render_invite_registration_page(client: ApiClient, token: str) -> None:
         submitted = st.form_submit_button(
             "Complete Registration & Sign In",
             type="primary",
-            use_container_width=True,
+            width="stretch",
         )
 
     if submitted:
@@ -94,7 +94,7 @@ def _render_login_form(client: ApiClient) -> None:
             "Tenant Slug (optional)",
             placeholder="Leave blank to use default tenant",
         )
-        submitted = st.form_submit_button("Sign In", type="primary", use_container_width=True)
+        submitted = st.form_submit_button("Sign In", type="primary", width="stretch")
 
     if submitted:
         if not email.strip() or not password:
@@ -185,6 +185,6 @@ def render_account_view(client: ApiClient) -> None:
             if not sessions:
                 st.info("No active refresh-token sessions found.")
             else:
-                st.dataframe(sessions, use_container_width=True, hide_index=True)
+                st.dataframe(sessions, width="stretch", hide_index=True)
         except ApiError as exc:
             st.error(f"Could not load sessions ({exc.status_code}): {exc.detail}")

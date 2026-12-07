@@ -45,8 +45,7 @@ async def create_group(
         description=request.description,
     )
     db.add(group)
-    await db.commit()
-    await db.refresh(group)
+    await db.flush()
 
     return GroupResponse(
         id=group.id,

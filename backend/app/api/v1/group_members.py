@@ -3,7 +3,7 @@ from __future__ import annotations
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, get_db
@@ -64,17 +64,30 @@ async def add_group_member(
             detail="User is not a member of this tenant",
         )
 
-    # Check if already a member
+    # Enforce one active department per user within a tenant
     existing = await db.execute(
-        select(GroupMember).where(
-            GroupMember.group_id == group_id,
+        select(GroupMember, Group)
+        .join(Group, GroupMember.group_id == Group.id)
+        .where(
+            GroupMember.tenant_id == tenant_id,
             GroupMember.user_id == request.user_id,
+            Group.deleted_at.is_(None),
         )
     )
-    if existing.scalar_one_or_none():
+    existing_row = existing.first()
+    if existing_row:
+        existing_gm, existing_group = existing_row
+        if existing_gm.group_id == group_id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="User is already a member of this department",
+            )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="User is already a member of this group",
+            detail=(
+                f"User already belongs to department '{existing_group.name}'. "
+                "Remove them from it first before assigning another."
+            ),
         )
 
     group_member = GroupMember(
@@ -83,8 +96,7 @@ async def add_group_member(
         tenant_id=tenant_id,
     )
     db.add(group_member)
-    await db.commit()
-    await db.refresh(group_member)
+    await db.flush()
 
     return GroupMemberResponse(
         id=group_member.id,
@@ -144,9 +156,11 @@ async def list_group_members(
                 group_id=m.group_id,
                 user_id=m.user_id,
                 tenant_id=m.tenant_id,
+                full_name=user.full_name,
+                email=user.email,
                 created_at=m.created_at,
             )
-            for m, _ in members
+            for m, user in members
         ],
         total=total,
     )

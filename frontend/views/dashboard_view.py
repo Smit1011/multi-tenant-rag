@@ -28,7 +28,7 @@ def render_dashboard_view(client: ApiClient, flags: RoleFlags) -> None:
     col1.metric("Tenant", tenant.get("name", "—"))
     col2.metric("Role", flags.role_label)
     col3.metric("Clearance", f"Level {me.get('clearance', '—')}")
-    col4.metric("Groups", len(me.get("groups") or []))
+    col4.metric("Departments", len(me.get("groups") or []))
 
     st.divider()
     st.subheader("Document Summary")
@@ -50,4 +50,4 @@ def render_dashboard_view(client: ApiClient, flags: RoleFlags) -> None:
     m5.metric("Failed", counts.get("failed", 0))
 
     if me.get("groups"):
-        st.caption(f"Active group memberships: {', '.join(me['groups'])}")
+        st.caption(f"Departments: {', '.join(me['groups'])}")

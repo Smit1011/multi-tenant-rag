@@ -41,7 +41,7 @@ def render_platform_view(client: ApiClient, flags: RoleFlags) -> None:
             tenants = []
 
         if tenants:
-            st.dataframe(tenants, use_container_width=True, hide_index=True)
+            st.dataframe(tenants, width="stretch", hide_index=True)
             tenant_labels = {t["id"]: f"{t['name']} ({t['slug']})" for t in tenants}
             tid = st.selectbox(
                 "Manage Tenant",
@@ -100,7 +100,7 @@ def render_platform_view(client: ApiClient, flags: RoleFlags) -> None:
             inv_resp = client.list_tenant_admin_invites(limit=100)
             invites = inv_resp.get("invites", [])
             if invites:
-                st.dataframe(invites, use_container_width=True, hide_index=True)
+                st.dataframe(invites, width="stretch", hide_index=True)
                 resend_labels = {
                     i["id"]: f"{i.get('email')} ({i.get('tenant_slug')}, {i.get('status')})"
                     for i in invites

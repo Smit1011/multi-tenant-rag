@@ -72,7 +72,7 @@ def render_sidebar(client: ApiClient, flags: RoleFlags) -> str:
 
         st.divider()
         all_devices = st.checkbox("Log out all devices", value=False, key="logout_all_devices")
-        if st.button("Log out", use_container_width=True):
+        if st.button("Log out", width="stretch"):
             try:
                 client.logout(all_devices=all_devices)
             except ApiError as exc:
