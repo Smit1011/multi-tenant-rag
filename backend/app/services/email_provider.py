@@ -17,6 +17,8 @@ class SMTPProvider:
         self.username = settings.smtp_user
         self.password = settings.smtp_password
         self.use_tls = settings.smtp_use_tls
+        self.start_tls = settings.smtp_start_tls
+        self.timeout = settings.smtp_timeout_seconds
         self.from_email = settings.smtp_from
 
     async def send(
@@ -40,6 +42,8 @@ class SMTPProvider:
             username=self.username,
             password=self.password,
             use_tls=self.use_tls,
+            start_tls=self.start_tls,
+            timeout=self.timeout,
         )
 
 

@@ -22,12 +22,12 @@ class TestInviteEndpoints:
 
     @pytest.fixture
     async def tenant_admin_token(
-        self, client: httpx.AsyncClient, tenant_admin_user: tuple[User, TenantMember]
+        self, client: httpx.AsyncClient, tenant: Tenant, tenant_admin_user: tuple[User, TenantMember]
     ) -> str:
         user, _ = tenant_admin_user
         response = await client.post(
             "/auth/login",
-            json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": "test-tenant"},
+            json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": tenant.slug},
         )
         return response.json()["access_token"]
 
@@ -114,7 +114,7 @@ class TestInviteEndpoints:
         user, _ = regular_user
         login_response = await client.post(
             "/auth/login",
-            json={"email": "user@example.com", "password": "UserPass@123", "tenant_slug": "test-tenant"},
+            json={"email": "user@example.com", "password": "UserPass@123", "tenant_slug": tenant.slug},
         )
         token = login_response.json()["access_token"]
 
@@ -340,7 +340,7 @@ class TestInviteEndpoints:
         assert response.status_code == 410
 
     async def test_preview_invite_tenant_admin_type(
-        self, client: httpx.AsyncClient, tenant: Tenant, db: AsyncSession, regular_user: tuple[User, TenantMember]
+        self, client: httpx.AsyncClient, tenant: Tenant, regular_user: tuple[User, TenantMember]
     ) -> None:
         user, _ = regular_user
         raw_token = generate_token_hash()
@@ -360,15 +360,15 @@ class TestInviteEndpoints:
             tenant_slug="new-tenant",
             created_by=user.id,
         )
-        db.add(invite)
-        await db.commit()
 
-        response = await client.get(f"/tenants/auth/invites/{raw_token}")
+        # NULL-tenant invites are restricted by RLS to rag_platform, so mock the lookup for rag_test
+        with patch("app.api.v1.invites.InviteRepository.get_by_token_hash", AsyncMock(return_value=invite)):
+            response = await client.get(f"/tenants/auth/invites/{raw_token}")
         assert response.status_code == 200
         data = response.json()
         assert data["tenant_name"] == "New Tenant"
         assert data["tenant_slug"] == "new-tenant"
-        assert data["tenant_id"] == f"pending-new-tenant"
+        assert data["tenant_id"] == "pending-new-tenant"
 
     async def test_accept_invite_new_user(
         self, client: httpx.AsyncClient, tenant: Tenant, db: AsyncSession, regular_user: tuple[User, TenantMember]
@@ -411,7 +411,9 @@ class TestInviteEndpoints:
         user, _ = regular_user
         raw_token = generate_token_hash()
         token_hash = hash_token(raw_token)
-        # Create invite for a different tenant where the user is not a member
+        # Switch transaction-local tenant context to tenant2 before inserting tenant2's invite
+        from app.db.session import set_tenant_context
+        await set_tenant_context(db, tenant2.id)
         invite = Invite(
             id=uuid4(),
             tenant_id=tenant2.id,
@@ -425,7 +427,7 @@ class TestInviteEndpoints:
             created_by=user.id,
         )
         db.add(invite)
-        await db.commit()
+        await db.flush()
 
         response = await client.post(
             "/tenants/auth/invites/accept",
@@ -537,14 +539,14 @@ class TestSuperadminInviteEndpoints:
         assert data["expires_at"]
 
     async def test_superadmin_invite_duplicate_slug(
-        self, client: httpx.AsyncClient, superadmin_token: str, tenant: Tenant
+        self, client: httpx.AsyncClient, superadmin_token: str, platform_tenant: Tenant
     ) -> None:
         response = await client.post(
             "/platform/tenant-admins/invite",
             json={
                 "email": "new@example.com",
                 "tenant_name": "Duplicate",
-                "tenant_slug": tenant.slug,
+                "tenant_slug": platform_tenant.slug,
             },
             headers={"Authorization": f"Bearer {superadmin_token}"},
         )
@@ -575,10 +577,10 @@ class TestSuperadminInviteEndpoints:
         assert "total" in data
 
     async def test_superadmin_update_tenant_status(
-        self, client: httpx.AsyncClient, superadmin_token: str, tenant: Tenant
+        self, client: httpx.AsyncClient, superadmin_token: str, platform_tenant: Tenant
     ) -> None:
         response = await client.patch(
-            f"/platform/tenants/{tenant.id}",
+            f"/platform/tenants/{platform_tenant.id}",
             json={"status": "suspended"},
             headers={"Authorization": f"Bearer {superadmin_token}"},
         )
@@ -587,10 +589,10 @@ class TestSuperadminInviteEndpoints:
         assert data["status"] == "suspended"
 
     async def test_superadmin_delete_tenant(
-        self, client: httpx.AsyncClient, superadmin_token: str, tenant2: Tenant
+        self, client: httpx.AsyncClient, superadmin_token: str, platform_tenant2: Tenant
     ) -> None:
         response = await client.delete(
-            f"/platform/tenants/{tenant2.id}?force=false",
+            f"/platform/tenants/{platform_tenant2.id}?force=false",
             headers={"Authorization": f"Bearer {superadmin_token}"},
         )
         assert response.status_code == 204

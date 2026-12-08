@@ -441,3 +441,267 @@ class TestDocumentValidation:
         parts = key.split(":")
         assert len(parts) == 2
         UUID(parts[0])  # Should not raise
+
+
+class TestDocumentServiceStorageUnit:
+    """Unit tests for DocumentService storage cleanup & transaction boundaries (no DB required)."""
+
+    @pytest.mark.asyncio
+    async def test_duplicate_upload_cleans_up_stored_file(self) -> None:
+        from io import BytesIO
+        mock_db = AsyncMock(spec=AsyncSession)
+        service = DocumentService(mock_db)
+        service.validate_folder = AsyncMock(return_value=None)
+        service.check_duplicate = AsyncMock(return_value=MagicMock(id=uuid4()))
+
+        with patch("app.services.document.storage_service") as mock_storage:
+            mock_storage.save_file.return_value = ("t/d/d.txt", 4, "a" * 64)
+            with pytest.raises(ValueError, match="already exists"):
+                await service.create_document(
+                    tenant_id=uuid4(),
+                    owner_id=uuid4(),
+                    file_obj=BytesIO(b"data"),
+                    filename="test.txt",
+                    mime_type="text/plain",
+                    size_bytes=4,
+                )
+
+            mock_storage.delete_file.assert_called_once_with("t/d/d.txt")
+            mock_db.commit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_failed_job_create_cleans_up_stored_file_without_commit(self) -> None:
+        from io import BytesIO
+        mock_db = AsyncMock(spec=AsyncSession)
+        service = DocumentService(mock_db)
+        service.validate_folder = AsyncMock(return_value=None)
+        service.check_duplicate = AsyncMock(return_value=None)
+        service.doc_repo.create = AsyncMock(return_value=MagicMock(id=uuid4()))
+        service.job_repo.create = AsyncMock(side_effect=RuntimeError("job insert failed"))
+
+        t_id = uuid4()
+        d_id = uuid4()
+        key = f"{t_id}/{d_id}/{d_id}.txt"
+        with patch("app.services.document.storage_service") as mock_storage, patch(
+            "app.services.audit.log_audit_event", new_callable=AsyncMock
+        ):
+            mock_storage.save_file.return_value = (key, 4, "c" * 64)
+            with pytest.raises(RuntimeError, match="job insert failed"):
+                await service.create_document(
+                    tenant_id=t_id,
+                    owner_id=uuid4(),
+                    file_obj=BytesIO(b"data"),
+                    filename="test.txt",
+                    mime_type="text/plain",
+                    size_bytes=4,
+                )
+
+            mock_storage.delete_file.assert_called_once_with(key)
+            mock_db.commit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_failed_db_insert_cleans_up_stored_file_without_commit(self) -> None:
+        from io import BytesIO
+        mock_db = AsyncMock(spec=AsyncSession)
+        service = DocumentService(mock_db)
+        service.validate_folder = AsyncMock(return_value=None)
+        service.check_duplicate = AsyncMock(return_value=None)
+        service.doc_repo.create = AsyncMock(side_effect=RuntimeError("db insert failed"))
+
+        with patch("app.services.document.storage_service") as mock_storage:
+            mock_storage.save_file.return_value = ("t/d/d.txt", 4, "b" * 64)
+            with pytest.raises(RuntimeError, match="db insert failed"):
+                await service.create_document(
+                    tenant_id=uuid4(),
+                    owner_id=uuid4(),
+                    file_obj=BytesIO(b"data"),
+                    filename="test.txt",
+                    mime_type="text/plain",
+                    size_bytes=4,
+                )
+
+            mock_storage.delete_file.assert_called_once_with("t/d/d.txt")
+            mock_db.commit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_failed_job_create_cleans_up_stored_file_without_commit(self) -> None:
+        from io import BytesIO
+        mock_db = AsyncMock(spec=AsyncSession)
+        service = DocumentService(mock_db)
+        service.validate_folder = AsyncMock(return_value=None)
+        service.check_duplicate = AsyncMock(return_value=None)
+        service.doc_repo.create = AsyncMock(return_value=MagicMock(id=uuid4()))
+        service.job_repo.create = AsyncMock(side_effect=RuntimeError("job insert failed"))
+
+        t_id = uuid4()
+        d_id = uuid4()
+        key = f"{t_id}/{d_id}/{d_id}.txt"
+        with patch("app.services.document.storage_service") as mock_storage, patch(
+            "app.services.audit.log_audit_event", new_callable=AsyncMock
+        ):
+            mock_storage.save_file.return_value = (key, 4, "c" * 64)
+            with pytest.raises(RuntimeError, match="job insert failed"):
+                await service.create_document(
+                    tenant_id=t_id,
+                    owner_id=uuid4(),
+                    file_obj=BytesIO(b"data"),
+                    filename="test.txt",
+                    mime_type="text/plain",
+                    size_bytes=4,
+                )
+
+            mock_storage.delete_file.assert_called_once_with(key)
+            mock_db.commit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_download_file_uses_storage_abstraction(self) -> None:
+        mock_db = AsyncMock(spec=AsyncSession)
+        service = DocumentService(mock_db)
+        fake_doc = MagicMock(
+            storage_path="t/d/d.txt",
+            filename="report.txt",
+            folder_id=None,
+        )
+        service.doc_repo.get_by_id_tenant = AsyncMock(return_value=fake_doc)
+
+        with patch("app.services.document.storage_service") as mock_storage:
+            from app.services.storage import LocalStorageService
+            local_mock = MagicMock(spec=LocalStorageService)
+            local_mock.file_exists.return_value = True
+            local_mock.resolve_local_path.return_value = MagicMock()
+            with patch("app.services.document.storage_service", local_mock), patch(
+                "app.services.audit.log_audit_event", new_callable=AsyncMock
+            ):
+                result = await service.download_file(uuid4(), uuid4())
+                assert result is not None
+                assert result[1] == "report.txt"
+                local_mock.file_exists.assert_called_once_with("t/d/d.txt")
+                local_mock.resolve_local_path.assert_called_once_with("t/d/d.txt")
+
+    @pytest.mark.asyncio
+    async def test_delete_document_defers_storage_delete_until_after_commit(self) -> None:
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        sync_engine = create_engine("sqlite:///:memory:")
+        SyncSession = sessionmaker(bind=sync_engine)
+        sync_session = SyncSession()
+
+        mock_db = AsyncMock(spec=AsyncSession)
+        mock_db.sync_session = sync_session
+        service = DocumentService(mock_db)
+        fake_doc = MagicMock(
+            id=uuid4(),
+            storage_path="t/d/d.txt",
+            filename="report.txt",
+            folder_id=None,
+        )
+        service.doc_repo.get_by_id_tenant = AsyncMock(return_value=fake_doc)
+        service.doc_repo.delete = AsyncMock(return_value=fake_doc)
+
+        with patch("app.services.audit.log_audit_event", new_callable=AsyncMock):
+            with patch("app.services.document.storage_service") as mock_storage:
+                sync_session.begin()
+                deleted = await service.delete_document(fake_doc.id, uuid4(), user_id=None)
+                assert deleted is True
+                # File must NOT be deleted before DB commit completes
+                mock_storage.delete_file.assert_not_called()
+
+                # Rollback must not delete the file and must cancel pending deletion
+                sync_session.rollback()
+                mock_storage.delete_file.assert_not_called()
+
+                # Now test commit path
+                sync_session.begin()
+                await service.delete_document(fake_doc.id, uuid4(), user_id=None)
+                sync_session.commit()
+                mock_storage.delete_file.assert_called_once_with("t/d/d.txt")
+
+        sync_session.close()
+        sync_engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_list_documents_acl_pagination_returns_exact_total_and_slice(self) -> None:
+        mock_db = AsyncMock(spec=AsyncSession)
+        service = DocumentService(mock_db)
+        t_id, u_id = uuid4(), uuid4()
+        service._get_identity_context = AsyncMock(return_value=MagicMock())
+
+        docs = [MagicMock(id=uuid4(), folder_id=None) for _ in range(5)]
+        service.doc_repo.list_by_tenant = AsyncMock(return_value=(docs, 5))
+
+        # Allow docs[0], docs[2], docs[4] (3 total authorized)
+        allowed_ids = {docs[0].id, docs[2].id, docs[4].id}
+
+        async def _fake_eval(_db, _identity, doc, _folder):
+            return MagicMock(allowed=(doc.id in allowed_ids))
+
+        with patch("app.services.document.evaluate_document_access", side_effect=_fake_eval):
+            page, total = await service.list_documents(
+                tenant_id=t_id, skip=1, limit=1, user_id=u_id
+            )
+
+        assert total == 3
+        assert len(page) == 1
+        assert page[0].id == docs[2].id
+        service.doc_repo.list_by_tenant.assert_awaited_once_with(
+            t_id, skip=0, limit=None, folder_id=None, status=None
+        )
+
+    @pytest.mark.asyncio
+    async def test_document_operations_emit_audit_events(self) -> None:
+        from io import BytesIO
+
+        mock_db = AsyncMock(spec=AsyncSession)
+        service = DocumentService(mock_db)
+        t_id, u_id, d_id = uuid4(), uuid4(), uuid4()
+        service.validate_folder = AsyncMock(return_value=None)
+        service.check_duplicate = AsyncMock(return_value=None)
+
+        fake_doc = MagicMock(
+            id=d_id,
+            tenant_id=t_id,
+            title="Doc",
+            filename="doc.txt",
+            mime_type="text/plain",
+            folder_id=None,
+            sensitivity=0,
+            storage_path=f"{t_id}/{d_id}/{d_id}.txt",
+        )
+        service.doc_repo.create = AsyncMock(return_value=fake_doc)
+        service.doc_repo.get_by_id_tenant = AsyncMock(return_value=fake_doc)
+        service.doc_repo.update = AsyncMock(return_value=fake_doc)
+        service.job_repo.create = AsyncMock(return_value=MagicMock(id=uuid4()))
+
+        with patch("app.services.audit.log_audit_event", new_callable=AsyncMock) as mock_audit, patch(
+            "app.services.document.storage_service"
+        ) as mock_storage, patch(
+            "app.services.policy.build_document_acl_metadata",
+            new=AsyncMock(return_value=(0, {"allowed_roles": [], "allowed_groups": [], "allowed_users": [], "denied_users": []})),
+        ):
+            mock_storage.save_file.return_value = (fake_doc.storage_path, 4, "a" * 64)
+            mock_storage.open_file.return_value = BytesIO(b"data")
+
+            await service.create_document(t_id, u_id, BytesIO(b"data"), "doc.txt", "text/plain", 4)
+            await service.update_document(d_id, t_id, title="New", user_id=None)
+            await service.open_download_stream(d_id, t_id, user_id=None)
+            await service.reprocess_document(d_id, t_id, user_id=None)
+
+            events = [call.kwargs["event_type"] for call in mock_audit.call_args_list]
+            assert events == [
+                "document.uploaded",
+                "document.updated",
+                "document.downloaded",
+                "document.reprocessed",
+            ]
+
+    def test_middlewares_are_pure_asgi_not_base_http_middleware(self) -> None:
+        from starlette.middleware.base import BaseHTTPMiddleware
+        from slowapi.middleware import SlowAPIASGIMiddleware
+        from app.middleware.request_id import RequestIdMiddleware
+        from app.main import app
+
+        assert not issubclass(RequestIdMiddleware, BaseHTTPMiddleware)
+        middleware_classes = {m.cls for m in app.user_middleware}
+        assert RequestIdMiddleware in middleware_classes
+        assert SlowAPIASGIMiddleware in middleware_classes

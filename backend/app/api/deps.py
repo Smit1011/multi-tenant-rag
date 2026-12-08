@@ -4,11 +4,12 @@ from typing import AsyncGenerator
 from uuid import UUID
 
 from fastapi import Depends, Header, HTTPException, status
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.security import decode_token, verify_token_type, is_token_expired
-from app.db.session import get_db as get_db_session
+from app.db.session import get_db as get_db_session, get_platform_db as get_platform_db_session, set_tenant_context
 from app.services.identity import resolve_identity
 
 settings = get_settings()
@@ -30,7 +31,14 @@ async def get_current_user(
             detail="Missing or invalid authorization header",
         )
 
-    token = authorization.split(" ")[1]
+    parts = authorization.split(" ", 1)
+    if len(parts) != 2 or not parts[1].strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or invalid authorization header",
+        )
+
+    token = parts[1].strip()
     payload = decode_token(token)
 
     if not payload or not verify_token_type(payload, "access") or is_token_expired(payload):
@@ -39,13 +47,27 @@ async def get_current_user(
             detail="Invalid or expired token",
         )
 
-    user_id = UUID(payload["sub"])
-    tenant_id_str = payload["tenant_id"]
+    try:
+        user_id = UUID(str(payload["sub"]))
+        tenant_id_str = str(payload["tenant_id"])
+    except (KeyError, ValueError, TypeError):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token payload claims",
+        )
 
-    # Handle superadmin with system tenant ID
+    # Handle superadmin with system tenant ID - must verify superadmin status in database
     if tenant_id_str == str(SYSTEM_TENANT_ID):
+        from app.models.user import User
+        user = await db.get(User, user_id)
+        if not user or not user.is_active or not user.is_superadmin or user.deleted_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Superadmin access required or account inactive",
+            )
         return {
-            "sub": str(user_id),
+            "sub": str(user.id),
+            "email": user.email,
             "tenant_id": str(SYSTEM_TENANT_ID),
             "tenant_slug": "system",
             "roles": ["superadmin"],
@@ -56,7 +78,18 @@ async def get_current_user(
             "permission_version": 1,
         }
 
-    tenant_id = UUID(tenant_id_str)
+    try:
+        tenant_id = UUID(tenant_id_str)
+    except (ValueError, TypeError):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid tenant ID in token",
+        )
+
+    # Set transaction-local tenant context for RLS before tenant-protected queries
+    if not db.in_transaction():
+        await db.begin()
+    await set_tenant_context(db, tenant_id)
 
     identity = await resolve_identity(db, user_id, tenant_id)
     if not identity:
@@ -85,19 +118,31 @@ async def get_current_user_optional(
     if not authorization or not authorization.startswith("Bearer "):
         return None
 
-    token = authorization.split(" ")[1]
+    parts = authorization.split(" ", 1)
+    if len(parts) != 2 or not parts[1].strip():
+        return None
+
+    token = parts[1].strip()
     payload = decode_token(token)
 
     if not payload or not verify_token_type(payload, "access") or is_token_expired(payload):
         return None
 
-    user_id = UUID(payload["sub"])
-    tenant_id_str = payload["tenant_id"]
+    try:
+        user_id = UUID(str(payload["sub"]))
+        tenant_id_str = str(payload["tenant_id"])
+    except (KeyError, ValueError, TypeError):
+        return None
 
-    # Handle superadmin with system tenant ID
+    # Handle superadmin with system tenant ID - must verify superadmin status in database
     if tenant_id_str == str(SYSTEM_TENANT_ID):
+        from app.models.user import User
+        user = await db.get(User, user_id)
+        if not user or not user.is_active or not user.is_superadmin or user.deleted_at is not None:
+            return None
         return {
-            "sub": str(user_id),
+            "sub": str(user.id),
+            "email": user.email,
             "tenant_id": str(SYSTEM_TENANT_ID),
             "tenant_slug": "system",
             "roles": ["superadmin"],
@@ -108,7 +153,15 @@ async def get_current_user_optional(
             "permission_version": 1,
         }
 
-    tenant_id = UUID(tenant_id_str)
+    try:
+        tenant_id = UUID(tenant_id_str)
+    except (ValueError, TypeError):
+        return None
+
+    # Set transaction-local tenant context for RLS before tenant-protected queries
+    if not db.in_transaction():
+        await db.begin()
+    await set_tenant_context(db, tenant_id)
 
     identity = await resolve_identity(db, user_id, tenant_id)
     if not identity:
@@ -138,7 +191,14 @@ async def get_current_superadmin(
             detail="Missing or invalid authorization header",
         )
 
-    token = authorization.split(" ")[1]
+    parts = authorization.split(" ", 1)
+    if len(parts) != 2 or not parts[1].strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or invalid authorization header",
+        )
+
+    token = parts[1].strip()
     payload = decode_token(token)
 
     if not payload or not verify_token_type(payload, "access") or is_token_expired(payload):
@@ -149,7 +209,7 @@ async def get_current_superadmin(
 
     user_id = UUID(payload["sub"])
 
-    # For superadmin, we don't need tenant context - check is_superadmin directly
+    # For superadmin, check is_superadmin directly
     from app.models.user import User
     user = await db.get(User, user_id)
     if not user or not user.is_active or not user.is_superadmin:
@@ -164,3 +224,15 @@ async def get_current_superadmin(
         "full_name": user.full_name,
         "is_superadmin": True,
     }
+
+
+async def get_platform_db(
+    superadmin: dict = Depends(get_current_superadmin),
+) -> AsyncGenerator[AsyncSession, None]:
+    """Dependency providing a dedicated platform database session (rag_platform role).
+    
+    Guarded by get_current_superadmin: ordinary users and unauthenticated callers
+    can NEVER acquire a platform database connection.
+    """
+    async for session in get_platform_db_session():
+        yield session

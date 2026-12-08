@@ -39,18 +39,22 @@ class TestStorageService:
         from io import BytesIO
         file_obj = BytesIO(file_content)
 
-        dest_path, size, sha256 = storage_service.save_file(
+        storage_key, size, sha256 = storage_service.save_file(
             tenant_id, document_id, file_obj, filename, "text/plain"
         )
 
-        assert dest_path.exists()
+        assert storage_key == f"{tenant_id}/{document_id}/{document_id}.txt"
+        assert storage_service.file_exists(storage_key)
         assert size == len(file_content)
         assert sha256 == hashlib.sha256(file_content).hexdigest()
-        assert dest_path.name == f"{document_id}.txt"
 
-        # Verify path structure
-        expected_path = temp_storage / str(tenant_id) / str(document_id)
-        assert dest_path.parent == expected_path
+        with storage_service.open_file(storage_key) as stored:
+            assert stored.read() == file_content
+
+        # Verify path structure on local disk
+        expected_path = temp_storage / str(tenant_id) / str(document_id) / f"{document_id}.txt"
+        assert expected_path.exists()
+        assert storage_service.resolve_local_path(storage_key) == expected_path.resolve()
 
     def test_save_file_with_pdf_extension(
         self, storage_service: StorageService
@@ -61,11 +65,11 @@ class TestStorageService:
         from io import BytesIO
         file_obj = BytesIO(file_content)
 
-        dest_path, _, _ = storage_service.save_file(
+        storage_key, _, _ = storage_service.save_file(
             uuid4(), uuid4(), file_obj, filename, "application/pdf"
         )
 
-        assert dest_path.suffix == ".pdf"
+        assert storage_key.endswith(".pdf")
 
     def test_save_file_without_extension(
         self, storage_service: StorageService
@@ -115,7 +119,7 @@ class TestStorageService:
         from io import BytesIO
         file_obj = BytesIO(file_content)
 
-        dest_path, _, _ = storage_service.save_file(
+        storage_key, _, _ = storage_service.save_file(
             tenant_id, document_id, file_obj, filename, "text/plain"
         )
 
@@ -124,7 +128,8 @@ class TestStorageService:
         document_dir = tenant_dir / str(document_id)
         assert tenant_dir.exists()
         assert document_dir.exists()
-        assert dest_path == document_dir / f"{document_id}.txt"
+        assert storage_key == f"{tenant_id}/{document_id}/{document_id}.txt"
+        assert (document_dir / f"{document_id}.txt").exists()
 
     def test_delete_file(
         self, storage_service: StorageService, temp_storage: Path
@@ -137,15 +142,16 @@ class TestStorageService:
         from io import BytesIO
         file_obj = BytesIO(file_content)
 
-        dest_path, _, _ = storage_service.save_file(
+        storage_key, _, _ = storage_service.save_file(
             tenant_id, document_id, file_obj, filename, "text/plain"
         )
 
-        assert dest_path.exists()
+        assert storage_service.file_exists(storage_key)
 
-        storage_service.delete_file(tenant_id, document_id)
+        storage_service.delete_file(storage_key)
 
-        # Document directory should be removed
+        assert not storage_service.file_exists(storage_key)
+        # Document directory should be removed when empty
         document_dir = temp_storage / str(tenant_id) / str(document_id)
         assert not document_dir.exists()
 
@@ -153,7 +159,8 @@ class TestStorageService:
         self, storage_service: StorageService
     ) -> None:
         # Should not raise
-        storage_service.delete_file(uuid4(), uuid4())
+        doc_id = uuid4()
+        storage_service.delete_file(f"{uuid4()}/{doc_id}/{doc_id}.txt")
 
     def test_validate_file_valid_pdf(self, storage_service: StorageService) -> None:
         # Should not raise
@@ -192,19 +199,16 @@ class TestStorageService:
         with pytest.raises(StorageError, match="exceeds limit"):
             storage_service.validate_file("test.txt", "text/plain", 26 * 1024 * 1024)
 
-    def test_generate_storage_path(
+    def test_generate_storage_key(
         self, storage_service: StorageService
     ) -> None:
         tenant_id = uuid4()
         document_id = uuid4()
-        filename = "document.pdf"
+        filename = "../../etc/passwd.pdf"
 
-        path = storage_service.generate_storage_path(tenant_id, document_id, filename)
+        key = storage_service.generate_storage_key(tenant_id, document_id, filename)
 
-        expected_name = f"{document_id}.pdf"
-        assert path.name == expected_name
-        assert path.parent.name == str(document_id)
-        assert path.parent.parent.name == str(tenant_id)
+        assert key == f"{tenant_id}/{document_id}/{document_id}.pdf"
 
     def test_validate_file_case_insensitive_extension(
         self, storage_service: StorageService
@@ -243,12 +247,12 @@ class TestStorageServiceEdgeCases:
         content = b"x" * chunk_size
         file_obj = BytesIO(content * num_chunks)
 
-        dest_path, size, sha256 = storage_service.save_file(
+        storage_key, size, sha256 = storage_service.save_file(
             tenant_id, document_id, file_obj, "large.txt", "text/plain"
         )
 
         assert size == total_size
-        assert dest_path.exists()
+        assert storage_service.file_exists(storage_key)
 
     def test_sha256_calculation_correct(
         self, storage_service: StorageService
@@ -267,7 +271,7 @@ class TestStorageServiceEdgeCases:
 
         assert sha256 == expected_hash
 
-    def test_multiple_files_same_tenant_document(
+    def test_overwrite_existing_document_key_rejected(
         self, storage_service: StorageService, temp_storage: Path
     ) -> None:
         tenant_id = uuid4()
@@ -279,19 +283,128 @@ class TestStorageServiceEdgeCases:
         file_obj = BytesIO(content)
 
         # Save first file
-        path1, _, _ = storage_service.save_file(
+        key1, _, _ = storage_service.save_file(
             tenant_id, document_id, file_obj, filename, "text/plain"
         )
 
-        # Save second file (should overwrite or create new)
-        file_obj = BytesIO(b"different content")
-        path2, _, _ = storage_service.save_file(
-            tenant_id, document_id, file_obj, filename, "text/plain"
+        # Second save to the exact same key must fail without overwriting
+        with pytest.raises(StorageError, match="already exists"):
+            storage_service.save_file(
+                tenant_id, document_id, BytesIO(b"different content"), filename, "text/plain"
+            )
+
+        with storage_service.open_file(key1) as stored:
+            assert stored.read() == content
+        # No stray temp files left behind
+        doc_dir = temp_storage / str(tenant_id) / str(document_id)
+        assert [p.name for p in doc_dir.iterdir()] == [f"{document_id}.txt"]
+
+    def test_concurrent_uploads_distinct_document_ids_isolated(
+        self, storage_service: StorageService
+    ) -> None:
+        tenant_id = uuid4()
+        doc1 = uuid4()
+        doc2 = uuid4()
+
+        from io import BytesIO
+        key1, _, _ = storage_service.save_file(
+            tenant_id, doc1, BytesIO(b"doc one"), "a.txt", "text/plain"
+        )
+        key2, _, _ = storage_service.save_file(
+            tenant_id, doc2, BytesIO(b"doc two"), "b.txt", "text/plain"
         )
 
-        assert path1 == path2
-        # Should have overwritten
-        assert path1.read_bytes() == b"different content"
+        assert key1 != key2
+        with storage_service.open_file(key1) as f1, storage_service.open_file(key2) as f2:
+            assert f1.read() == b"doc one"
+            assert f2.read() == b"doc two"
+
+    def test_failed_read_cleans_up_temp_file(
+        self, storage_service: StorageService, temp_storage: Path
+    ) -> None:
+        tenant_id = uuid4()
+        document_id = uuid4()
+
+        class FailingStream:
+            def __init__(self) -> None:
+                self._calls = 0
+
+            def read(self, _size: int = -1) -> bytes:
+                self._calls += 1
+                if self._calls == 1:
+                    return b"partial"
+                raise RuntimeError("stream interrupted")
+
+        with pytest.raises(RuntimeError, match="stream interrupted"):
+            storage_service.save_file(
+                tenant_id, document_id, FailingStream(), "fail.txt", "text/plain"
+            )
+
+        doc_dir = temp_storage / str(tenant_id) / str(document_id)
+        assert not doc_dir.exists()
+
+    def test_same_filename_different_document_ids_isolated(
+        self, storage_service: StorageService
+    ) -> None:
+        tenant_id = uuid4()
+        doc1 = uuid4()
+        doc2 = uuid4()
+
+        from io import BytesIO
+        key1, _, _ = storage_service.save_file(
+            tenant_id, doc1, BytesIO(b"%PDF-1.4 one"), "report.pdf", "application/pdf"
+        )
+        key2, _, _ = storage_service.save_file(
+            tenant_id, doc2, BytesIO(b"%PDF-1.4 two"), "report.pdf", "application/pdf"
+        )
+
+        assert key1 == f"{tenant_id}/{doc1}/{doc1}.pdf"
+        assert key2 == f"{tenant_id}/{doc2}/{doc2}.pdf"
+        assert key1 != key2
+        with storage_service.open_file(key1) as f1, storage_service.open_file(key2) as f2:
+            assert f1.read() == b"%PDF-1.4 one"
+            assert f2.read() == b"%PDF-1.4 two"
+
+    @pytest.mark.parametrize(
+        "bad_key",
+        [
+            "",
+            "   ",
+            f" {uuid4()}/{uuid4()}/{uuid4()}.txt",
+            f"{uuid4()}/{uuid4()}/{uuid4()}.txt/",
+            "/etc/passwd",
+            "../secret.txt",
+            "tenant/../../secret.txt",
+            "tenant\\doc\\file.txt",
+            f"{uuid4()}//{uuid4()}/{uuid4()}.txt",
+            f"{uuid4()}/./{uuid4()}.txt",
+            f"{uuid4()}/{uuid4()}/{uuid4()}\x00.txt",
+            "C:foo.txt",
+            f"{uuid4()}/{uuid4()}",
+            f"{uuid4()}/{uuid4()}/{uuid4()}/{uuid4()}.txt",
+            f"not-a-uuid/{uuid4()}/{uuid4()}.txt",
+            f"{uuid4()}/not-a-uuid/not-a-uuid.txt",
+            f"{uuid4()}/{uuid4()}/{uuid4()}.txt",  # mismatched doc vs filename UUID
+            f"{uuid4()}/{uuid4()}/file.exe",
+        ],
+    )
+    def test_path_traversal_and_malformed_keys_rejected(
+        self, storage_service: StorageService, bad_key: str
+    ) -> None:
+        with pytest.raises(StorageError, match="Invalid storage key"):
+            storage_service.open_file(bad_key)
+        with pytest.raises(StorageError, match="Invalid storage key"):
+            storage_service.delete_file(bad_key)
+        with pytest.raises(StorageError, match="Invalid storage key"):
+            storage_service.file_exists(bad_key)
+        assert storage_service.resolve_local_path(bad_key) is None
+
+    def test_open_nonexistent_file_raises_storage_error(
+        self, storage_service: StorageService
+    ) -> None:
+        doc_id = uuid4()
+        with pytest.raises(StorageError, match="not found"):
+            storage_service.open_file(f"{uuid4()}/{doc_id}/{doc_id}.txt")
 
     def test_special_characters_in_filename(
         self, storage_service: StorageService
@@ -304,12 +417,11 @@ class TestStorageServiceEdgeCases:
         from io import BytesIO
         file_obj = BytesIO(b"%PDF test")
 
-        dest_path, _, _ = storage_service.save_file(
+        storage_key, _, _ = storage_service.save_file(
             tenant_id, document_id, file_obj, filename, "application/pdf"
         )
 
-        assert dest_path.suffix == ".pdf"
-
+        assert storage_key.endswith(".pdf")
 
     def test_unicode_filename(
         self, storage_service: StorageService
@@ -321,8 +433,8 @@ class TestStorageServiceEdgeCases:
         from io import BytesIO
         file_obj = BytesIO(b"%PDF test")
 
-        dest_path, _, _ = storage_service.save_file(
+        storage_key, _, _ = storage_service.save_file(
             tenant_id, document_id, file_obj, filename, "application/pdf"
         )
 
-        assert dest_path.suffix == ".pdf"
+        assert storage_key.endswith(".pdf")

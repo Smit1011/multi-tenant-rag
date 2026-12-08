@@ -5,8 +5,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import jwt
-from passlib.hash import argon2
+from pwdlib import PasswordHash
+from pwdlib.hashers.argon2 import Argon2Hasher
 from pydantic import BaseModel
+
+_password_hash = PasswordHash((Argon2Hasher(),))
 
 from app.core.config import get_settings
 
@@ -34,13 +37,24 @@ class TokenPayload(BaseModel):
     jti: str
 
 
+class RefreshTokenPayload(BaseModel):
+    sub: str
+    tenant_id: str
+    family_id: str
+    type: str = "refresh"
+    exp: int
+    iat: int
+    jti: str
+
+
+
 def hash_password(password: str) -> str:
-    return argon2.hash(password)
+    return _password_hash.hash(password)
 
 
 def verify_password(password: str, password_hash: str) -> bool:
     try:
-        return argon2.verify(password, password_hash)
+        return _password_hash.verify(password, password_hash)
     except Exception:
         return False
 
@@ -101,23 +115,28 @@ def create_refresh_token(
     expire = now + (expires_delta or timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS))
     jti = secrets.token_urlsafe(16)
 
-    payload = {
-        "sub": user_id,
-        "tenant_id": tenant_id,
-        "family_id": family_id,
-        "type": "refresh",
-        "exp": int(expire.timestamp()),
-        "iat": int(now.timestamp()),
-        "jti": jti,
-    }
+    payload = RefreshTokenPayload(
+        sub=user_id,
+        tenant_id=tenant_id,
+        family_id=family_id,
+        type="refresh",
+        exp=int(expire.timestamp()),
+        iat=int(now.timestamp()),
+        jti=jti,
+    )
 
-    token = jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+    token = jwt.encode(payload.model_dump(), SECRET_KEY, algorithm=ALGORITHM)
     return token, jti
 
 
 def decode_token(token: str) -> dict[str, Any] | None:
     try:
-        return jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        return jwt.decode(
+            token,
+            SECRET_KEY,
+            algorithms=[ALGORITHM],
+            options={"require": ["exp", "iat", "sub", "type", "jti"]},
+        )
     except jwt.PyJWTError:
         return None
 

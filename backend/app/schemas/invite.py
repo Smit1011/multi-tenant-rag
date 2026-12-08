@@ -30,6 +30,7 @@ class InviteAcceptRequest(BaseModel):
     token: str
     password: str = Field(min_length=8, max_length=128)
     full_name: str = Field(min_length=1, max_length=255)
+    email: Optional[EmailStr] = None
 
 
 class InviteResponse(BaseModel):
@@ -44,6 +45,8 @@ class InviteResponse(BaseModel):
     revoked_at: Optional[datetime] = None
     status: str
     created_at: datetime
+    email_status: str = "pending"
+    email_sent_at: Optional[datetime] = None
 
 
 class InviteListResponse(BaseModel):

@@ -3,21 +3,20 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_superadmin, get_db
+from app.api.deps import get_current_superadmin, get_platform_db
 from app.core.config import get_settings
 from app.core.security import generate_token_hash, hash_token
-from app.models.invite import Invite, InviteStatus, InviteType
+from app.models.invite import Invite, InviteEmailStatus, InviteStatus, InviteType
 from app.models.tenant import Tenant, TenantMember
 from app.models.document import Document
 from app.models.user import User
 from app.repositories.user import InviteRepository, TenantRepository, UserRepository
-from app.services.email import EmailService
-from app.services.email_provider import get_email_provider
+from app.services.email import dispatch_invite_email_task
 
 router = APIRouter(prefix="/platform", tags=["platform"])
 settings = get_settings()
@@ -61,8 +60,9 @@ TenantListResponse.model_rebuild()
 @router.post("/tenant-admins/invite", response_model=TenantAdminInviteResponse, status_code=status.HTTP_201_CREATED)
 async def invite_tenant_admin(
     request: TenantAdminInviteRequest,
+    background_tasks: BackgroundTasks,
     current_superadmin: dict = Depends(get_current_superadmin),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_platform_db),
 ) -> TenantAdminInviteResponse:
     """Invite a tenant admin to create a new tenant."""
     tenant_repo = TenantRepository(db)
@@ -101,19 +101,22 @@ async def invite_tenant_admin(
         tenant_name=request.tenant_name,
         tenant_slug=request.tenant_slug,
         max_uses=1,
+        email_status=InviteEmailStatus.pending.value,
     )
     db.add(invite)
     await db.flush()
 
-    # Send email
-    email_service = EmailService(get_email_provider(), settings.smtp_from)
-    invite_url = f"{settings.frontend_url}/auth/invites/{raw_token}"
-    await email_service.send_invite(
+    invite_url = f"{settings.frontend_url.rstrip('/')}/?invite_token={raw_token}"
+    background_tasks.add_task(
+        dispatch_invite_email_task,
+        invite_id=invite.id,
+        tenant_id=None,
         to=request.email,
         tenant_name=request.tenant_name,
         invite_url=invite_url,
         role="owner",
         expires_at=expires_at.isoformat(),
+        actor_id=UUID(current_superadmin["sub"]),
     )
 
     return TenantAdminInviteResponse(
@@ -123,12 +126,73 @@ async def invite_tenant_admin(
     )
 
 
+@router.post("/tenant-admins/invites/{invite_id}/resend", response_model=TenantAdminInviteResponse)
+async def resend_tenant_admin_invite(
+    invite_id: UUID,
+    background_tasks: BackgroundTasks,
+    current_superadmin: dict = Depends(get_current_superadmin),
+    db: AsyncSession = Depends(get_platform_db),
+) -> TenantAdminInviteResponse:
+    """Rotate token and resend a pending tenant_admin invite email."""
+    invite = await db.get(Invite, invite_id)
+    if not invite or invite.invite_type != InviteType.tenant_admin:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Invite not found",
+        )
+
+    if invite.status != InviteStatus.pending.value:
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="Invite is no longer pending",
+        )
+
+    if invite.expires_at < datetime.now(timezone.utc):
+        invite.status = InviteStatus.expired.value
+        await db.flush()
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="Invite expired",
+        )
+
+    if not invite.email:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invite has no target email address",
+        )
+
+    raw_token = generate_token_hash()
+    invite.token_hash = hash_token(raw_token)
+    invite.email_status = InviteEmailStatus.pending.value
+    invite.email_last_error = None
+    await db.flush()
+
+    invite_url = f"{settings.frontend_url.rstrip('/')}/?invite_token={raw_token}"
+    background_tasks.add_task(
+        dispatch_invite_email_task,
+        invite_id=invite.id,
+        tenant_id=None,
+        to=invite.email,
+        tenant_name=invite.tenant_name or "",
+        invite_url=invite_url,
+        role=invite.role,
+        expires_at=invite.expires_at.isoformat(),
+        actor_id=UUID(current_superadmin["sub"]),
+    )
+
+    return TenantAdminInviteResponse(
+        invite_id=str(invite.id),
+        invite_url=invite_url,
+        expires_at=invite.expires_at,
+    )
+
+
 @router.get("/tenant-admins/invites", response_model=dict)
 async def list_tenant_admin_invites(
     skip: int = 0,
     limit: int = 50,
     current_superadmin: dict = Depends(get_current_superadmin),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_platform_db),
 ) -> dict:
     """List all tenant_admin invites."""
     stmt = (
@@ -169,7 +233,7 @@ async def list_tenants(
     limit: int = 50,
     status_filter: str = "active",
     current_superadmin: dict = Depends(get_current_superadmin),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_platform_db),
 ) -> TenantListResponse:
     """List all tenants with stats."""
     stmt = select(Tenant).where(Tenant.deleted_at.is_(None))
@@ -210,7 +274,7 @@ async def list_tenants(
                 id=str(tenant.id),
                 name=tenant.name,
                 slug=tenant.slug,
-                status=tenant.status,
+                status=tenant.status.value if hasattr(tenant.status, "value") else str(tenant.status),
                 created_at=tenant.created_at,
                 user_count=user_count,
                 document_count=doc_count,
@@ -224,7 +288,7 @@ async def list_tenants(
 async def get_tenant(
     tenant_id: UUID,
     current_superadmin: dict = Depends(get_current_superadmin),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_platform_db),
 ) -> TenantResponse:
     """Get tenant details with stats."""
     tenant = await db.get(Tenant, tenant_id)
@@ -252,7 +316,7 @@ async def get_tenant(
         id=str(tenant.id),
         name=tenant.name,
         slug=tenant.slug,
-        status=tenant.status,
+        status=tenant.status.value if hasattr(tenant.status, "value") else str(tenant.status),
         created_at=tenant.created_at,
         user_count=user_count,
         document_count=doc_count,
@@ -264,7 +328,7 @@ async def update_tenant(
     tenant_id: UUID,
     request: TenantUpdateRequest,
     current_superadmin: dict = Depends(get_current_superadmin),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_platform_db),
 ) -> TenantResponse:
     """Update tenant status (active/suspended/deleted)."""
     tenant = await db.get(Tenant, tenant_id)
@@ -294,7 +358,7 @@ async def delete_tenant(
     tenant_id: UUID,
     force: bool = False,
     current_superadmin: dict = Depends(get_current_superadmin),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_platform_db),
 ) -> None:
     """Delete tenant (soft delete by default, hard delete with force=true)."""
     tenant = await db.get(Tenant, tenant_id)

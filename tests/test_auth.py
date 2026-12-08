@@ -25,71 +25,6 @@ from app.models.user import User
 class TestAuthEndpoints:
     """Test authentication endpoints."""
 
-    @pytest.fixture
-    async def superadmin_user(self, db: AsyncSession) -> User:
-        user = User(
-            id=uuid4(),
-            email="superadmin@example.com",
-            password_hash=hash_password("SuperAdmin@123"),
-            full_name="Super Admin",
-            is_active=True,
-            is_superadmin=True,
-        )
-        db.add(user)
-        await db.commit()
-        await db.refresh(user)
-        return user
-
-    @pytest.fixture
-    async def tenant_admin_user(self, db: AsyncSession, tenant: Tenant) -> tuple[User, TenantMember]:
-        user = User(
-            id=uuid4(),
-            email="tenantadmin@example.com",
-            password_hash=hash_password("TenantAdmin@123"),
-            full_name="Tenant Admin",
-            is_active=True,
-        )
-        db.add(user)
-        await db.flush()
-
-        member = TenantMember(
-            id=uuid4(),
-            tenant_id=tenant.id,
-            user_id=user.id,
-            role=MemberRole.owner,
-            clearance=3,
-            status=MemberStatus.active,
-        )
-        db.add(member)
-        await db.commit()
-        await db.refresh(user)
-        return user, member
-
-    @pytest.fixture
-    async def regular_user(self, db: AsyncSession, tenant: Tenant) -> tuple[User, TenantMember]:
-        user = User(
-            id=uuid4(),
-            email="user@example.com",
-            password_hash=hash_password("UserPass@123"),
-            full_name="Regular User",
-            is_active=True,
-        )
-        db.add(user)
-        await db.flush()
-
-        member = TenantMember(
-            id=uuid4(),
-            tenant_id=tenant.id,
-            user_id=user.id,
-            role=MemberRole.member,
-            clearance=1,
-            status=MemberStatus.active,
-        )
-        db.add(member)
-        await db.commit()
-        await db.refresh(user)
-        return user, member
-
     async def test_login_superadmin_success(
         self, client: httpx.AsyncClient, superadmin_user: User
     ) -> None:
@@ -105,12 +40,12 @@ class TestAuthEndpoints:
         assert data["token_type"] == "bearer"
 
     async def test_login_tenant_admin_success(
-        self, client: httpx.AsyncClient, tenant_admin_user: tuple[User, TenantMember]
+        self, client: httpx.AsyncClient, tenant: Tenant, tenant_admin_user: tuple[User, TenantMember]
     ) -> None:
         user, _ = tenant_admin_user
         response = await client.post(
             "/auth/login",
-            json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": "test-tenant"},
+            json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": tenant.slug},
         )
 
         assert response.status_code == 200
@@ -130,11 +65,11 @@ class TestAuthEndpoints:
         assert response.status_code == 200
 
     async def test_login_invalid_password(
-        self, client: httpx.AsyncClient, tenant_admin_user: tuple[User, TenantMember]
+        self, client: httpx.AsyncClient, tenant: Tenant, tenant_admin_user: tuple[User, TenantMember]
     ) -> None:
         response = await client.post(
             "/auth/login",
-            json={"email": "tenantadmin@example.com", "password": "WrongPassword", "tenant_slug": "test-tenant"},
+            json={"email": "tenantadmin@example.com", "password": "WrongPassword", "tenant_slug": tenant.slug},
         )
 
         assert response.status_code == 401
@@ -170,12 +105,12 @@ class TestAuthEndpoints:
         assert response.status_code == 403
 
     async def test_refresh_token_success(
-        self, client: httpx.AsyncClient, tenant_admin_user: tuple[User, TenantMember]
+        self, client: httpx.AsyncClient, tenant: Tenant, tenant_admin_user: tuple[User, TenantMember]
     ) -> None:
         user, _ = tenant_admin_user
         login_response = await client.post(
             "/auth/login",
-            json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": "test-tenant"},
+            json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": tenant.slug},
         )
         refresh_token = login_response.json()["refresh_token"]
 
@@ -191,12 +126,12 @@ class TestAuthEndpoints:
         assert data["refresh_token"] != refresh_token
 
     async def test_refresh_token_reuse_detection(
-        self, client: httpx.AsyncClient, tenant_admin_user: tuple[User, TenantMember], db: AsyncSession
+        self, client: httpx.AsyncClient, tenant: Tenant, tenant_admin_user: tuple[User, TenantMember], db: AsyncSession
     ) -> None:
         user, _ = tenant_admin_user
         login_response = await client.post(
             "/auth/login",
-            json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": "test-tenant"},
+            json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": tenant.slug},
         )
         refresh_token = login_response.json()["refresh_token"]
 
@@ -237,12 +172,12 @@ class TestAuthEndpoints:
         assert response.status_code == 401
 
     async def test_logout_revokes_token(
-        self, client: httpx.AsyncClient, tenant_admin_user: tuple[User, TenantMember]
+        self, client: httpx.AsyncClient, tenant: Tenant, tenant_admin_user: tuple[User, TenantMember]
     ) -> None:
         user, _ = tenant_admin_user
         login_response = await client.post(
             "/auth/login",
-            json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": "test-tenant"},
+            json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": tenant.slug},
         )
         refresh_token = login_response.json()["refresh_token"]
 
@@ -254,11 +189,22 @@ class TestAuthEndpoints:
         assert response.status_code == 401
 
     async def test_switch_tenant_success(
-        self, client: httpx.AsyncClient, tenant_admin_user: tuple[User, TenantMember], tenant2: Tenant, db: AsyncSession
+        self, client: httpx.AsyncClient, tenant: Tenant, tenant_admin_user: tuple[User, TenantMember], tenant2: Tenant, db: AsyncSession
     ) -> None:
-        user, member = tenant_admin_user
+        from app.db.session import set_tenant_context
+        user, _ = tenant_admin_user
+
+        # Login to tenant 1 first (while tenant 1 context is active for get_user_tenants fallback)
+        await set_tenant_context(db, tenant.id)
+        login_response = await client.post(
+            "/auth/login",
+            json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": tenant.slug},
+        )
+        access_token = login_response.json()["access_token"]
+
         # Add user to second tenant
         from app.models.tenant import TenantMember as TM, MemberRole as MR, MemberStatus as MS
+        await set_tenant_context(db, tenant2.id)
         member2 = TM(
             id=uuid4(),
             tenant_id=tenant2.id,
@@ -268,31 +214,49 @@ class TestAuthEndpoints:
             status=MS.active,
         )
         db.add(member2)
-        await db.commit()
-        
-        login_response = await client.post(
-            "/auth/login",
-            json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": "test-tenant"},
-        )
-        access_token = login_response.json()["access_token"]
+        await db.flush()
 
-        response = await client.post(
-            "/auth/switch-tenant",
-            json={"tenant_slug": tenant2.slug},
-            headers={"Authorization": f"Bearer {access_token}"},
-        )
+        # Platform session is disabled in conftest; provide multi-tenant memberships for switch_tenant lookup
+        memberships = [
+            {
+                "tenant_id": str(tenant.id),
+                "tenant_name": tenant.name,
+                "tenant_slug": tenant.slug,
+                "role": "owner",
+                "clearance": 3,
+                "status": "active",
+                "joined_at": datetime.now(timezone.utc),
+            },
+            {
+                "tenant_id": str(tenant2.id),
+                "tenant_name": tenant2.name,
+                "tenant_slug": tenant2.slug,
+                "role": "member",
+                "clearance": 1,
+                "status": "active",
+                "joined_at": datetime.now(timezone.utc),
+            },
+        ]
+        with patch("app.api.v1.auth.get_user_tenants", return_value=memberships):
+            response = await client.post(
+                "/auth/switch-tenant",
+                json={"tenant_slug": tenant2.slug},
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
 
         assert response.status_code == 200
         data = response.json()
         assert "access_token" in data
 
     async def test_switch_tenant_not_member(
-        self, client: httpx.AsyncClient, tenant_admin_user: tuple[User, TenantMember], tenant2: Tenant
+        self, client: httpx.AsyncClient, tenant: Tenant, tenant_admin_user: tuple[User, TenantMember], tenant2: Tenant, db: AsyncSession
     ) -> None:
+        from app.db.session import set_tenant_context
         user, _ = tenant_admin_user
+        await set_tenant_context(db, tenant.id)
         login_response = await client.post(
             "/auth/login",
-            json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": "test-tenant"},
+            json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": tenant.slug},
         )
         access_token = login_response.json()["access_token"]
 
@@ -305,12 +269,12 @@ class TestAuthEndpoints:
         assert response.status_code == 403
 
     async def test_get_me(
-        self, client: httpx.AsyncClient, tenant_admin_user: tuple[User, TenantMember]
+        self, client: httpx.AsyncClient, tenant: Tenant, tenant_admin_user: tuple[User, TenantMember]
     ) -> None:
         user, _ = tenant_admin_user
         login_response = await client.post(
             "/auth/login",
-            json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": "test-tenant"},
+            json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": tenant.slug},
         )
         access_token = login_response.json()["access_token"]
 
@@ -328,7 +292,7 @@ class TestAuthEndpoints:
         self, client: httpx.AsyncClient, tenant_admin_user: tuple[User, TenantMember]
     ) -> None:
         response = await client.post(
-            "/auth/password/reset",
+            "/auth/password/forgot",
             json={"email": "tenantadmin@example.com"},
         )
         assert response.status_code == 202
@@ -343,12 +307,12 @@ class TestAuthEndpoints:
         assert response.status_code == 400
 
     async def test_change_password_success(
-        self, client: httpx.AsyncClient, tenant_admin_user: tuple[User, TenantMember]
+        self, client: httpx.AsyncClient, tenant: Tenant, tenant_admin_user: tuple[User, TenantMember]
     ) -> None:
         user, _ = tenant_admin_user
         login_response = await client.post(
             "/auth/login",
-            json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": "test-tenant"},
+            json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": tenant.slug},
         )
         access_token = login_response.json()["access_token"]
 
@@ -361,12 +325,12 @@ class TestAuthEndpoints:
         assert response.status_code == 200
 
     async def test_change_password_wrong_current(
-        self, client: httpx.AsyncClient, tenant_admin_user: tuple[User, TenantMember]
+        self, client: httpx.AsyncClient, tenant: Tenant, tenant_admin_user: tuple[User, TenantMember]
     ) -> None:
         user, _ = tenant_admin_user
         login_response = await client.post(
             "/auth/login",
-            json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": "test-tenant"},
+            json={"email": "tenantadmin@example.com", "password": "TenantAdmin@123", "tenant_slug": tenant.slug},
         )
         access_token = login_response.json()["access_token"]
 
@@ -458,18 +422,3 @@ class TestSecurityUtilities:
         h1 = hash_token(token)
         h2 = hash_token(token)
         assert h1 == h2
-
-
-# Additional fixtures needed
-@pytest.fixture
-async def tenant2(db: AsyncSession) -> Tenant:
-    tenant = Tenant(
-        id=uuid4(),
-        name="Second Tenant",
-        slug="second-tenant",
-        status="active",
-    )
-    db.add(tenant)
-    await db.commit()
-    await db.refresh(tenant)
-    return tenant
