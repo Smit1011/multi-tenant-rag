@@ -16,17 +16,28 @@ class Embedder:
     def dimension(self) -> int:
         return self._dimension
 
+    def _embed_batch(self, texts: List[str]) -> List[List[float]]:
+        response = requests.post(
+            f"{self.api_url}/embed",
+            json={"texts": texts},
+            headers={"Authorization": f"Bearer {self.api_key}"}
+        )
+        try:
+            response.raise_for_status()
+        except requests.HTTPError as error:
+            if len(texts) == 1 or error.response is None or error.response.status_code != 413:
+                raise
+
+            midpoint = len(texts) // 2
+            return self._embed_batch(texts[:midpoint]) + self._embed_batch(texts[midpoint:])
+
+        return response.json()["embeddings"]
+
     def embed(self, texts: List[str], batch_size: int = 8, show_progress: bool = False) -> np.ndarray:
         all_embeddings = []
         for i in range(0, len(texts), batch_size):
             batch = texts[i:i + batch_size]
-            response = requests.post(
-                f"{self.api_url}/embed",
-                json={"texts": batch},
-                headers={"Authorization": f"Bearer {self.api_key}"}
-            )
-            response.raise_for_status()
-            all_embeddings.extend(response.json()["embeddings"])
+            all_embeddings.extend(self._embed_batch(batch))
         
         return np.array(all_embeddings, dtype=np.float32)
 

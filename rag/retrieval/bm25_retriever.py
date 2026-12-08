@@ -9,7 +9,7 @@ class BM25Retriever:
     def __init__(self, index_dir: Path):
         self.indexer = BM25Indexer(index_dir)
 
-    def retrieve(self, query: str, identity: QueryIdentity, k: int = 10, search_k: Optional[int] = None) -> tuple[List[Dict[str, Any]], int]:
+    def retrieve(self, query: str, identity: QueryIdentity, k: int = 5, search_k: Optional[int] = None) -> tuple[List[Dict[str, Any]], int]:
         filtered_indices = self._metadata_filter(identity, search_k)
 
         if not filtered_indices:

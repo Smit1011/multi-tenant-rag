@@ -1,10 +1,12 @@
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any, Tuple, Optional
 import tiktoken
 
+
 class ContextBuilder:
-    def __init__(self, max_tokens: int = 7500):
+    def __init__(self, max_tokens: int = 7500, content_resolver: Optional[Any] = None):
         self.max_tokens = max_tokens
         self.encoder = tiktoken.get_encoding("cl100k_base")
+        self.content_resolver = content_resolver
 
     def build(self, chunks: List[Dict[str, Any]], method_label: str = "") -> Tuple[str, Dict[int, Dict[str, Any]]]:
         context_parts = []
@@ -42,7 +44,17 @@ class ContextBuilder:
 
         return "\n".join(context_parts), citation_map
 
+    def _enrich_chunks(self, chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Enrich chunks with content from SQLite if resolver is available."""
+        if self.content_resolver and chunks:
+            return self.content_resolver.enrich(chunks)
+        return chunks
+
     def build_separated(self, semantic_chunks: List[Dict[str, Any]], bm25_chunks: List[Dict[str, Any]]) -> Tuple[str, Dict[int, Dict[str, Any]]]:
+        # Enrich BOTH lists with full content from SQLite
+        semantic_chunks = self._enrich_chunks(semantic_chunks)
+        bm25_chunks = self._enrich_chunks(bm25_chunks)
+
         sem_context, sem_citations = self.build(semantic_chunks, "semantic")
         bm25_context, bm25_citations = self.build(bm25_chunks, "bm25")
 

@@ -5,9 +5,11 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from rag.ingestion.embedder import Embedder
 from rag.ingestion.faiss_indexer import FAISSIndexer
+from rag.ingestion.chunk_store import ChunkStore
 from rag.retrieval.faiss_retriever import FAISSRetriever
 from rag.retrieval.comparison_retriever import ComparisonRetriever
 from rag.retrieval.context_builder import ContextBuilder
+from rag.retrieval.content_resolver import ChunkContentResolver
 from rag.retrieval.prompt_builder import build_prompt
 from rag.retrieval.acl_filter import QueryIdentity
 from rag.generation.llm_client import GroqClient
@@ -40,14 +42,15 @@ class QueryResponse:
     total_latency_ms: float = 0.0
 
 class QueryService:
-    def __init__(self, index_dir: Path):
+    def __init__(self, index_dir: Path, chunks_db: Path):
         self.embedder = Embedder()
         self.comparison_retriever = ComparisonRetriever(index_dir, self.embedder)
-        self.context_builder = ContextBuilder()
+        self.content_resolver = ChunkContentResolver(chunks_db)
+        self.context_builder = ContextBuilder(content_resolver=self.content_resolver)
         self.llm_client = GroqClient()
         self.encoder = tiktoken.get_encoding("cl100k_base")
 
-    async def query(self, question: str, identity: QueryIdentity, k: int = 10) -> QueryResponse:
+    async def query(self, question: str, identity: QueryIdentity, k: int = 5) -> QueryResponse:
         start_total = time.perf_counter()
         
         # 1. RETRIEVAL: Comparison (semantic + BM25)
@@ -172,7 +175,7 @@ class QueryService:
             total_latency_ms=total_latency
         )
 
-    def query_sync(self, question: str, identity: QueryIdentity, k: int = 10) -> QueryResponse:
+    def query_sync(self, question: str, identity: QueryIdentity, k: int = 5) -> QueryResponse:
         import asyncio
         return asyncio.run(self.query(question, identity, k))
 
@@ -188,7 +191,7 @@ if __name__ == "__main__":
     parser.add_argument("--role", required=True, choices=["member", "admin", "owner"])
     parser.add_argument("--clearance", type=int, required=True, choices=[0, 1, 2, 3])
     parser.add_argument("--groups", default="", help="Comma-separated groups")
-    parser.add_argument("--k", type=int, default=10, help="Number of chunks per method (total 2*k)")
+    parser.add_argument("--k", type=int, default=5, help="Number of chunks per method (total 2*k)")
     parser.add_argument("--output", choices=["json", "pretty"], default="pretty")
     
     args = parser.parse_args()
@@ -202,7 +205,10 @@ if __name__ == "__main__":
         groups=groups
     )
     
-    service = QueryService(Path("rag/ingestion/output/faiss_index"))
+    service = QueryService(
+        Path("rag/ingestion/output/faiss_index"),
+        Path("rag/ingestion/output/chunks.db")
+    )
     response = service.query_sync(args.query, identity, k=args.k)
     
     result = {
@@ -261,8 +267,12 @@ if __name__ == "__main__":
         print(f"SEMANTIC RESULTS ({response.semantic_results['count']}):")
         for chunk in response.semantic_results['chunks']:
             print(f"  [S{chunk['chunk_num']}] doc={chunk['doc_id']}, section={chunk['section']}, sensitivity={chunk['sensitivity']}, score={chunk.get('similarity_score', 0):.4f}")
+            content_preview = chunk.get('content', '')[:500]
+            print(f"      TEXT: {content_preview}{'...' if len(chunk.get('content', '')) > 500 else ''}")
         print("-" * 80)
         print(f"BM25 RESULTS ({response.bm25_results['count']}):")
         for chunk in response.bm25_results['chunks']:
             print(f"  [B{chunk['chunk_num']}] doc={chunk['doc_id']}, section={chunk['section']}, sensitivity={chunk['sensitivity']}, score={chunk.get('similarity_score', 0):.4f}")
+            content_preview = chunk.get('content', '')[:500]
+            print(f"      TEXT: {content_preview}{'...' if len(chunk.get('content', '')) > 500 else ''}")
         print("-" * 80)

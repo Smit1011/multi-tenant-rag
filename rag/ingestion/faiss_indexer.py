@@ -27,15 +27,10 @@ class FAISSIndexer:
             self.metadata = []
 
     def save(self):
-        # Strip content field before saving metadata
-        clean_metadata = []
-        for meta in self.metadata:
-            clean = {k: v for k, v in meta.items() if k != 'content'}
-            clean.append(clean)
-        
+        # Keep content field for retrieval display
         faiss.write_index(self.index, str(self.index_file))
         with open(self.metadata_file, 'w') as f:
-            json.dump(clean_metadata, f, indent=2)
+            json.dump(self.metadata, f, indent=2)
 
     def add(self, vectors: np.ndarray, metadatas: List[Dict[str, Any]]):
         if vectors.shape[1] != self.dimension:
@@ -75,6 +70,7 @@ class FAISSIndexer:
 
     def rebuild(self, vectors: np.ndarray, metadatas: List[Dict[str, Any]]):
         self.index = faiss.IndexFlatIP(self.dimension)
+        self.metadata = []
         self.add(vectors, metadatas)
         self.save()
 

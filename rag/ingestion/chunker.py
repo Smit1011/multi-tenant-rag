@@ -17,7 +17,7 @@ class Chunk:
     acl_version: int = 1
 
 class Chunker:
-    def __init__(self, token_limit: int = 500, overlap: int = 75, min_tokens: int = 50, max_tokens: int = 700):
+    def __init__(self, token_limit: int = 1000, overlap: int = 200, min_tokens: int = 50, max_tokens: int = 1200):
         self.token_limit = token_limit
         self.overlap = overlap
         self.min_tokens = min_tokens

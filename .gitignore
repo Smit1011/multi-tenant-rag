@@ -26,3 +26,4 @@ backend/storage/*
 .DS_Store
 Thumbs.db
 rag/ingestion/output/
+rag/tests/output

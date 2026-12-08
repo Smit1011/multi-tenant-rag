@@ -9,7 +9,7 @@ class FAISSRetriever:
         self.indexer = FAISSIndexer(index_dir, embedder.dimension)
         self.embedder = embedder
 
-    def retrieve(self, query: str, identity: QueryIdentity, k: int = 15, search_k: Optional[int] = None) -> tuple[List[Dict[str, Any]], int]:
+    def retrieve(self, query: str, identity: QueryIdentity, k: int = 5, search_k: Optional[int] = None) -> tuple[List[Dict[str, Any]], int]:
         """
         Retrieve chunks using metadata-first filtering, then FAISS search.
         

@@ -13,7 +13,7 @@ class ComparisonRetriever:
         bm25_index_dir = Path(index_dir).parent / "bm25_index"
         self.bm25_retriever = BM25Retriever(bm25_index_dir)
 
-    def retrieve(self, query: str, identity: QueryIdentity, k: int = 10, search_k: Optional[int] = None) -> Dict[str, Any]:
+    def retrieve(self, query: str, identity: QueryIdentity, k: int = 5, search_k: Optional[int] = None) -> Dict[str, Any]:
         sem_chunks, sem_blocked = self.semantic_retriever.retrieve(query, identity, k=k, search_k=search_k)
         bm25_chunks, bm25_blocked = self.bm25_retriever.retrieve(query, identity, k=k, search_k=search_k)
 

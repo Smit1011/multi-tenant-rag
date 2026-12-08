@@ -25,7 +25,10 @@ EMBEDDING_API_AVAILABLE = is_embedding_api_available()
 if EMBEDDING_API_AVAILABLE:
     @pytest.fixture(scope="class")
     def service():
-        return QueryService(Path(__file__).parent.parent / "ingestion" / "output" / "faiss_index")
+        return QueryService(
+            Path(__file__).parent.parent / "ingestion" / "output" / "faiss_index",
+            Path(__file__).parent.parent / "ingestion" / "output" / "chunks.db"
+        )
 else:
     @pytest.fixture(scope="class")
     def service():
@@ -122,7 +125,10 @@ class TestLLM:
         from rag.query_service import QueryService
         from pathlib import Path
         
-        service = QueryService(Path(__file__).parent.parent / "ingestion" / "output" / "faiss_index")
+        service = QueryService(
+        Path(__file__).parent.parent / "ingestion" / "output" / "faiss_index",
+        Path(__file__).parent.parent / "ingestion" / "output" / "chunks.db"
+    )
         response = service.query_sync("test query", admin_identity, k=7)
         assert response.retrieval_latency_ms >= 0
         assert response.llm_latency_ms >= 0
@@ -140,7 +146,10 @@ class TestLLM:
         from rag.query_service import QueryService
         from pathlib import Path
         
-        service = QueryService(Path(__file__).parent.parent / "ingestion" / "output" / "faiss_index")
+        service = QueryService(
+        Path(__file__).parent.parent / "ingestion" / "output" / "faiss_index",
+        Path(__file__).parent.parent / "ingestion" / "output" / "chunks.db"
+    )
         response = service.query_sync("salary data", member_identity, k=5)
         # Member with clearance=1 should not see restricted salary data
         # Model may refuse with various phrasings - check for key refusal indicators
