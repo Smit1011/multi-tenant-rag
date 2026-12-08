@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import MutableMapping
+from collections.abc import Iterator, MutableMapping
+from contextlib import contextmanager
 from typing import Any
 from uuid import UUID
 
@@ -44,15 +45,38 @@ class ApiClient:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self._transport = transport
+        self._shared_client: httpx.Client | None = None
 
-    def _build_client(self, timeout: float | None = None) -> httpx.Client:
+    def _build_client(
+        self,
+        timeout: float | None = None,
+        limits: httpx.Limits | None = None,
+    ) -> httpx.Client:
         kwargs: dict[str, Any] = {
             "base_url": self.base_url,
             "timeout": timeout or self.timeout,
         }
+        if limits is not None:
+            kwargs["limits"] = limits
         if self._transport is not None:
             kwargs["transport"] = self._transport
         return httpx.Client(**kwargs)
+
+    @contextmanager
+    def pooled(self) -> Iterator[ApiClient]:
+        """Reuse a single httpx.Client connection pool across multiple requests."""
+        if self._shared_client is not None:
+            yield self
+            return
+        client = self._build_client(
+            limits=httpx.Limits(max_connections=12, max_keepalive_connections=6)
+        )
+        self._shared_client = client
+        try:
+            yield self
+        finally:
+            self._shared_client = None
+            client.close()
 
     @staticmethod
     def _extract_detail(response: httpx.Response) -> str:
@@ -124,8 +148,17 @@ class ApiClient:
             headers["Authorization"] = f"Bearer {token}"
 
         try:
-            with self._build_client(timeout=timeout) as client:
-                resp = client.request(method, path, headers=headers, **kwargs)
+            if self._shared_client is not None:
+                resp = self._shared_client.request(
+                    method,
+                    path,
+                    headers=headers,
+                    timeout=timeout or self.timeout,
+                    **kwargs,
+                )
+            else:
+                with self._build_client(timeout=timeout) as client:
+                    resp = client.request(method, path, headers=headers, **kwargs)
         except httpx.TimeoutException as exc:
             raise ApiError(504, "Request timed out. The backend may be busy.") from exc
         except httpx.RequestError as exc:

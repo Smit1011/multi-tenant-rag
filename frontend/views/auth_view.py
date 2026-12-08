@@ -14,15 +14,12 @@ def render_unauthenticated_view(client: ApiClient) -> None:
         return
 
     st.title("Multi-Tenant RAG — Sign In")
-    tabs = st.tabs(["Login", "Accept Invite", "Reset Password"])
+    tabs = st.tabs(["Login", "Reset Password"])
 
     with tabs[0]:
         _render_login_form(client)
 
     with tabs[1]:
-        _render_manual_invite_form(client)
-
-    with tabs[2]:
         _render_password_reset_forms(client)
 
 
@@ -105,22 +102,6 @@ def _render_login_form(client: ApiClient) -> None:
             st.rerun()
         except ApiError as exc:
             st.error(f"Login failed ({exc.status_code}): {exc.detail}")
-
-
-def _render_manual_invite_form(client: ApiClient) -> None:
-    """Fallback form if a user opens the app manually and pastes an invite token."""
-    st.info("If you received an invitation email, clicking its link opens registration directly.")
-    with st.form("manual_invite_lookup_form"):
-        token_input = st.text_input("Invite Token", placeholder="Paste your invitation token")
-        lookup_btn = st.form_submit_button("Continue to Registration", type="primary")
-    if lookup_btn:
-        token = token_input.strip()
-        if not token:
-            st.error("Please enter an invite token.")
-            return
-        st.session_state[INVITE_TOKEN_KEY] = token
-        st.session_state.pop("invite_preview_data", None)
-        st.rerun()
 
 
 def _render_password_reset_forms(client: ApiClient) -> None:
