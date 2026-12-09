@@ -163,6 +163,20 @@ async def upload_dataset_zip(
     raw_zip = await zip_file.read()
     batch_id = uuid4()
     uploaded_count = 0
+    skipped_duplicates = 0
+
+    existing_docs = (
+        await db.execute(
+            select(Document.folder_id, Document.filename, Document.sha256).where(
+                Document.tenant_id == tenant_id,
+                Document.deleted_at.is_(None),
+            )
+        )
+    ).all()
+    existing_names: set[tuple[Optional[UUID], str]] = {
+        (row[0], row[1].strip().lower()) for row in existing_docs if row[1]
+    }
+    existing_hashes: set[str] = {row[2] for row in existing_docs if row[2]}
 
     existing_groups = (
         await db.execute(
@@ -233,20 +247,29 @@ async def upload_dataset_zip(
                 folder_by_name[dept_key] = folder
 
             doc_id = uuid4()
+            filename = Path(raw_name).name
+            file_sha256 = hashlib.sha256(file_bytes).hexdigest()
+            name_key = (folder.id, filename.strip().lower())
+            if name_key in existing_names or file_sha256 in existing_hashes:
+                skipped_duplicates += 1
+                continue
+
             storage_key, saved_size, sha256 = storage_service.save_file(
                 tenant_id=tenant_id,
                 document_id=doc_id,
                 file_obj=BytesIO(file_bytes),
-                filename=Path(raw_name).name,
+                filename=filename,
                 mime_type=mime_type or "text/plain",
             )
+            existing_names.add(name_key)
+            existing_hashes.add(sha256)
 
             doc = Document(
                 id=doc_id,
                 tenant_id=tenant_id,
                 folder_id=folder.id,
                 title=Path(raw_name).stem,
-                filename=Path(raw_name).name,
+                filename=filename,
                 mime_type=mime_type or "application/octet-stream",
                 size_bytes=saved_size,
                 sha256=sha256,
@@ -289,8 +312,19 @@ async def upload_dataset_zip(
 
             uploaded_count += 1
 
+    if uploaded_count == 0 and skipped_duplicates > 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"All {skipped_duplicates} file(s) already exist (duplicate filename or content)",
+        )
+
     await db.flush()
-    return {"batch_id": str(batch_id), "status": "uploaded", "total_files": uploaded_count}
+    return {
+        "batch_id": str(batch_id),
+        "status": "uploaded",
+        "total_files": uploaded_count,
+        "skipped_duplicates": skipped_duplicates,
+    }
 
 
 @router.post("/batches/{batch_id}/run", status_code=status.HTTP_202_ACCEPTED)
@@ -483,282 +517,6 @@ async def get_document(
     )
 
 
-_EXT_TO_MIME = {
-    ".md": "text/markdown",
-    ".markdown": "text/markdown",
-    ".pdf": "application/pdf",
-    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    ".txt": "text/plain",
-}
-
-
-@router.post("/datasets/upload", status_code=status.HTTP_201_CREATED)
-async def upload_dataset_zip(
-    zip_file: UploadFile = File(...),
-    acl_map_file: UploadFile = File(...),
-    current_user: dict = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-) -> dict:
-    """Upload and unzip a dataset archive + acl_map.json without starting ingestion yet."""
-    tenant_id, owner_id = _require_tenant_admin(current_user)
-
-    raw_acl = await acl_map_file.read()
-    try:
-        acl_data = json.loads(raw_acl.decode("utf-8"))
-        if not isinstance(acl_data, dict):
-            raise ValueError("acl_map.json must be a JSON object")
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid acl_map.json: {exc}",
-        )
-
-    raw_zip = await zip_file.read()
-    batch_id = uuid4()
-    uploaded_count = 0
-
-    existing_groups = (
-        await db.execute(
-            select(Group).where(Group.tenant_id == tenant_id, Group.deleted_at.is_(None))
-        )
-    ).scalars().all()
-    group_by_name = {g.name.lower(): g for g in existing_groups}
-
-    existing_folders = (
-        await db.execute(
-            select(Folder).where(Folder.tenant_id == tenant_id, Folder.deleted_at.is_(None))
-        )
-    ).scalars().all()
-    folder_by_name = {f.name.lower(): f for f in existing_folders}
-
-    try:
-        zf = zipfile.ZipFile(BytesIO(raw_zip))
-    except zipfile.BadZipFile:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid .zip file")
-
-    with zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            raw_name = info.filename.replace("\\", "/").lstrip("/")
-            if not raw_name or ".." in raw_name.split("/") or raw_name.startswith("__MACOSX"):
-                continue
-
-            ext = Path(raw_name).suffix.lower()
-            mime_type = _EXT_TO_MIME.get(ext) or mimetypes.guess_type(raw_name)[0]
-            if ext not in _EXT_TO_MIME:
-                continue
-
-            file_bytes = zf.read(info.filename)
-            if not file_bytes:
-                continue
-
-            # Match ACL entry by full rel path or path stripped of top-level folder
-            parts = raw_name.split("/")
-            candidates = [raw_name]
-            if len(parts) > 1:
-                candidates.append("/".join(parts[1:]))
-            acl_entry = None
-            for cand in candidates:
-                if cand in acl_data:
-                    acl_entry = acl_data[cand]
-                    break
-            sensitivity = (
-                int(acl_entry.get("sensitivity", 0))
-                if isinstance(acl_entry, dict)
-                else int(acl_entry or 0)
-            )
-            sensitivity = max(0, min(3, sensitivity))
-
-            dept_name = parts[1] if len(parts) > 2 else (parts[0] if len(parts) > 1 else "general")
-            dept_key = dept_name.lower()
-            folder = folder_by_name.get(dept_key)
-            if folder is None:
-                folder = Folder(
-                    tenant_id=tenant_id,
-                    name=dept_name,
-                    path=f"/{dept_name}",
-                    sensitivity=0,
-                    created_by=owner_id,
-                )
-                db.add(folder)
-                await db.flush()
-                folder_by_name[dept_key] = folder
-
-            doc_id = uuid4()
-            storage_key, saved_size, sha256 = storage_service.save_file(
-                tenant_id=tenant_id,
-                document_id=doc_id,
-                file_obj=BytesIO(file_bytes),
-                filename=Path(raw_name).name,
-                mime_type=mime_type or "text/plain",
-            )
-
-            doc = Document(
-                id=doc_id,
-                tenant_id=tenant_id,
-                folder_id=folder.id,
-                title=Path(raw_name).stem,
-                filename=Path(raw_name).name,
-                mime_type=mime_type or "application/octet-stream",
-                size_bytes=saved_size,
-                sha256=sha256,
-                storage_path=storage_key,
-                sensitivity=sensitivity,
-                owner_id=owner_id,
-                status=DocumentStatus.uploaded.value,
-                batch_id=batch_id,
-            )
-            db.add(doc)
-            await db.flush()
-
-            if sensitivity == 0:
-                for grp in group_by_name.values():
-                    db.add(
-                        DocumentACL(
-                            document_id=doc.id,
-                            tenant_id=tenant_id,
-                            principal_type=ACLPrincipalType.group.value,
-                            principal_id=grp.id,
-                            permission=ACLPermission.allow.value,
-                        )
-                    )
-            else:
-                grp = group_by_name.get(dept_key)
-                if grp is None:
-                    grp = Group(tenant_id=tenant_id, name=dept_name, description=f"{dept_name} department")
-                    db.add(grp)
-                    await db.flush()
-                    group_by_name[dept_key] = grp
-                db.add(
-                    DocumentACL(
-                        document_id=doc.id,
-                        tenant_id=tenant_id,
-                        principal_type=ACLPrincipalType.group.value,
-                        principal_id=grp.id,
-                        permission=ACLPermission.allow.value,
-                    )
-                )
-
-            uploaded_count += 1
-
-    await db.flush()
-    return {"batch_id": str(batch_id), "status": "uploaded", "total_files": uploaded_count}
-
-
-@router.post("/batches/{batch_id}/run", status_code=status.HTTP_202_ACCEPTED)
-async def run_ingestion_batch(
-    batch_id: UUID,
-    current_user: dict = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-) -> dict:
-    """Enqueue ingestion jobs for all uploaded documents in a batch."""
-    tenant_id, _ = _require_tenant_admin(current_user)
-
-    docs = (
-        await db.execute(
-            select(Document).where(
-                Document.tenant_id == tenant_id,
-                Document.batch_id == batch_id,
-                Document.deleted_at.is_(None),
-                Document.status.in_([DocumentStatus.uploaded.value, DocumentStatus.failed.value]),
-            )
-        )
-    ).scalars().all()
-
-    if not docs:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="No uploaded documents found for this batch",
-        )
-
-    for doc in docs:
-        doc.status = DocumentStatus.pending.value
-        job = IngestionJob(
-            document_id=doc.id,
-            tenant_id=tenant_id,
-            status=JobStatus.queued.value,
-            idempotency_key=f"batch:{batch_id}:{doc.id}:{uuid4().hex[:8]}",
-            payload={
-                "storage_path": doc.storage_path,
-                "mime_type": doc.mime_type,
-                "sensitivity": doc.sensitivity,
-                "acl_source": {},
-            },
-        )
-        db.add(job)
-
-    await db.flush()
-    return {"batch_id": str(batch_id), "status": "queued"}
-
-
-@router.get("/batches/{batch_id}/status")
-async def get_ingestion_batch_status(
-    batch_id: UUID,
-    current_user: dict = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-) -> dict:
-    """Return percentage-only embedding/ingestion progress for a batch."""
-    tenant_id, _ = _require_tenant_user(current_user)
-
-    docs = (
-        await db.execute(
-            select(Document).where(
-                Document.tenant_id == tenant_id,
-                Document.batch_id == batch_id,
-                Document.deleted_at.is_(None),
-            )
-        )
-    ).scalars().all()
-
-    if not docs:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Batch not found")
-
-    doc_ids = [d.id for d in docs]
-    jobs = (
-        await db.execute(
-            select(IngestionJob).where(
-                IngestionJob.tenant_id == tenant_id,
-                IngestionJob.document_id.in_(doc_ids),
-            )
-        )
-    ).scalars().all()
-    latest_job_by_doc = {j.document_id: j for j in jobs}
-
-    total_docs = len(docs)
-    doc_progress_sum = 0.0
-    any_processing = False
-    any_failed = False
-
-    for doc in docs:
-        if doc.status == DocumentStatus.ready.value:
-            doc_progress_sum += 1.0
-        elif doc.status == DocumentStatus.failed.value:
-            doc_progress_sum += 1.0
-            any_failed = True
-        elif doc.status in (DocumentStatus.pending.value, DocumentStatus.processing.value):
-            any_processing = True
-            job = latest_job_by_doc.get(doc.id)
-            if job and job.payload:
-                tot = job.payload.get("total_chunks") or 0
-                emb = job.payload.get("embedded_chunks") or 0
-                if tot > 0:
-                    doc_progress_sum += min(1.0, emb / tot)
-
-    percent = int(round((doc_progress_sum / max(total_docs, 1)) * 100))
-    if all(d.status == DocumentStatus.uploaded.value for d in docs):
-        batch_status = "uploaded"
-    elif any_processing:
-        batch_status = "processing"
-    elif any_failed:
-        batch_status = "completed_with_errors"
-    else:
-        batch_status = "completed"
-        percent = 100
-
-    return {"batch_id": str(batch_id), "status": batch_status, "percent": percent}
-
-
 @router.get("/{document_id}/status", response_model=DocumentStatusResponse)
 async def get_document_status(
     document_id: UUID,
@@ -851,282 +609,6 @@ async def update_document(
         created_at=document.created_at,
         updated_at=document.updated_at,
     )
-
-
-_EXT_TO_MIME = {
-    ".md": "text/markdown",
-    ".markdown": "text/markdown",
-    ".pdf": "application/pdf",
-    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    ".txt": "text/plain",
-}
-
-
-@router.post("/datasets/upload", status_code=status.HTTP_201_CREATED)
-async def upload_dataset_zip(
-    zip_file: UploadFile = File(...),
-    acl_map_file: UploadFile = File(...),
-    current_user: dict = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-) -> dict:
-    """Upload and unzip a dataset archive + acl_map.json without starting ingestion yet."""
-    tenant_id, owner_id = _require_tenant_admin(current_user)
-
-    raw_acl = await acl_map_file.read()
-    try:
-        acl_data = json.loads(raw_acl.decode("utf-8"))
-        if not isinstance(acl_data, dict):
-            raise ValueError("acl_map.json must be a JSON object")
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid acl_map.json: {exc}",
-        )
-
-    raw_zip = await zip_file.read()
-    batch_id = uuid4()
-    uploaded_count = 0
-
-    existing_groups = (
-        await db.execute(
-            select(Group).where(Group.tenant_id == tenant_id, Group.deleted_at.is_(None))
-        )
-    ).scalars().all()
-    group_by_name = {g.name.lower(): g for g in existing_groups}
-
-    existing_folders = (
-        await db.execute(
-            select(Folder).where(Folder.tenant_id == tenant_id, Folder.deleted_at.is_(None))
-        )
-    ).scalars().all()
-    folder_by_name = {f.name.lower(): f for f in existing_folders}
-
-    try:
-        zf = zipfile.ZipFile(BytesIO(raw_zip))
-    except zipfile.BadZipFile:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid .zip file")
-
-    with zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            raw_name = info.filename.replace("\\", "/").lstrip("/")
-            if not raw_name or ".." in raw_name.split("/") or raw_name.startswith("__MACOSX"):
-                continue
-
-            ext = Path(raw_name).suffix.lower()
-            mime_type = _EXT_TO_MIME.get(ext) or mimetypes.guess_type(raw_name)[0]
-            if ext not in _EXT_TO_MIME:
-                continue
-
-            file_bytes = zf.read(info.filename)
-            if not file_bytes:
-                continue
-
-            # Match ACL entry by full rel path or path stripped of top-level folder
-            parts = raw_name.split("/")
-            candidates = [raw_name]
-            if len(parts) > 1:
-                candidates.append("/".join(parts[1:]))
-            acl_entry = None
-            for cand in candidates:
-                if cand in acl_data:
-                    acl_entry = acl_data[cand]
-                    break
-            sensitivity = (
-                int(acl_entry.get("sensitivity", 0))
-                if isinstance(acl_entry, dict)
-                else int(acl_entry or 0)
-            )
-            sensitivity = max(0, min(3, sensitivity))
-
-            dept_name = parts[1] if len(parts) > 2 else (parts[0] if len(parts) > 1 else "general")
-            dept_key = dept_name.lower()
-            folder = folder_by_name.get(dept_key)
-            if folder is None:
-                folder = Folder(
-                    tenant_id=tenant_id,
-                    name=dept_name,
-                    path=f"/{dept_name}",
-                    sensitivity=0,
-                    created_by=owner_id,
-                )
-                db.add(folder)
-                await db.flush()
-                folder_by_name[dept_key] = folder
-
-            doc_id = uuid4()
-            storage_key, saved_size, sha256 = storage_service.save_file(
-                tenant_id=tenant_id,
-                document_id=doc_id,
-                file_obj=BytesIO(file_bytes),
-                filename=Path(raw_name).name,
-                mime_type=mime_type or "text/plain",
-            )
-
-            doc = Document(
-                id=doc_id,
-                tenant_id=tenant_id,
-                folder_id=folder.id,
-                title=Path(raw_name).stem,
-                filename=Path(raw_name).name,
-                mime_type=mime_type or "application/octet-stream",
-                size_bytes=saved_size,
-                sha256=sha256,
-                storage_path=storage_key,
-                sensitivity=sensitivity,
-                owner_id=owner_id,
-                status=DocumentStatus.uploaded.value,
-                batch_id=batch_id,
-            )
-            db.add(doc)
-            await db.flush()
-
-            if sensitivity == 0:
-                for grp in group_by_name.values():
-                    db.add(
-                        DocumentACL(
-                            document_id=doc.id,
-                            tenant_id=tenant_id,
-                            principal_type=ACLPrincipalType.group.value,
-                            principal_id=grp.id,
-                            permission=ACLPermission.allow.value,
-                        )
-                    )
-            else:
-                grp = group_by_name.get(dept_key)
-                if grp is None:
-                    grp = Group(tenant_id=tenant_id, name=dept_name, description=f"{dept_name} department")
-                    db.add(grp)
-                    await db.flush()
-                    group_by_name[dept_key] = grp
-                db.add(
-                    DocumentACL(
-                        document_id=doc.id,
-                        tenant_id=tenant_id,
-                        principal_type=ACLPrincipalType.group.value,
-                        principal_id=grp.id,
-                        permission=ACLPermission.allow.value,
-                    )
-                )
-
-            uploaded_count += 1
-
-    await db.flush()
-    return {"batch_id": str(batch_id), "status": "uploaded", "total_files": uploaded_count}
-
-
-@router.post("/batches/{batch_id}/run", status_code=status.HTTP_202_ACCEPTED)
-async def run_ingestion_batch(
-    batch_id: UUID,
-    current_user: dict = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-) -> dict:
-    """Enqueue ingestion jobs for all uploaded documents in a batch."""
-    tenant_id, _ = _require_tenant_admin(current_user)
-
-    docs = (
-        await db.execute(
-            select(Document).where(
-                Document.tenant_id == tenant_id,
-                Document.batch_id == batch_id,
-                Document.deleted_at.is_(None),
-                Document.status.in_([DocumentStatus.uploaded.value, DocumentStatus.failed.value]),
-            )
-        )
-    ).scalars().all()
-
-    if not docs:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="No uploaded documents found for this batch",
-        )
-
-    for doc in docs:
-        doc.status = DocumentStatus.pending.value
-        job = IngestionJob(
-            document_id=doc.id,
-            tenant_id=tenant_id,
-            status=JobStatus.queued.value,
-            idempotency_key=f"batch:{batch_id}:{doc.id}:{uuid4().hex[:8]}",
-            payload={
-                "storage_path": doc.storage_path,
-                "mime_type": doc.mime_type,
-                "sensitivity": doc.sensitivity,
-                "acl_source": {},
-            },
-        )
-        db.add(job)
-
-    await db.flush()
-    return {"batch_id": str(batch_id), "status": "queued"}
-
-
-@router.get("/batches/{batch_id}/status")
-async def get_ingestion_batch_status(
-    batch_id: UUID,
-    current_user: dict = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-) -> dict:
-    """Return percentage-only embedding/ingestion progress for a batch."""
-    tenant_id, _ = _require_tenant_user(current_user)
-
-    docs = (
-        await db.execute(
-            select(Document).where(
-                Document.tenant_id == tenant_id,
-                Document.batch_id == batch_id,
-                Document.deleted_at.is_(None),
-            )
-        )
-    ).scalars().all()
-
-    if not docs:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Batch not found")
-
-    doc_ids = [d.id for d in docs]
-    jobs = (
-        await db.execute(
-            select(IngestionJob).where(
-                IngestionJob.tenant_id == tenant_id,
-                IngestionJob.document_id.in_(doc_ids),
-            )
-        )
-    ).scalars().all()
-    latest_job_by_doc = {j.document_id: j for j in jobs}
-
-    total_docs = len(docs)
-    doc_progress_sum = 0.0
-    any_processing = False
-    any_failed = False
-
-    for doc in docs:
-        if doc.status == DocumentStatus.ready.value:
-            doc_progress_sum += 1.0
-        elif doc.status == DocumentStatus.failed.value:
-            doc_progress_sum += 1.0
-            any_failed = True
-        elif doc.status in (DocumentStatus.pending.value, DocumentStatus.processing.value):
-            any_processing = True
-            job = latest_job_by_doc.get(doc.id)
-            if job and job.payload:
-                tot = job.payload.get("total_chunks") or 0
-                emb = job.payload.get("embedded_chunks") or 0
-                if tot > 0:
-                    doc_progress_sum += min(1.0, emb / tot)
-
-    percent = int(round((doc_progress_sum / max(total_docs, 1)) * 100))
-    if all(d.status == DocumentStatus.uploaded.value for d in docs):
-        batch_status = "uploaded"
-    elif any_processing:
-        batch_status = "processing"
-    elif any_failed:
-        batch_status = "completed_with_errors"
-    else:
-        batch_status = "completed"
-        percent = 100
-
-    return {"batch_id": str(batch_id), "status": batch_status, "percent": percent}
 
 
 @router.delete("/{document_id}", status_code=status.HTTP_204_NO_CONTENT)

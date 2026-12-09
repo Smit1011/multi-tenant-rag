@@ -599,18 +599,18 @@ async def request_password_reset(
 
     user = await user_repo.get_by_email(body.email)
     if not user:
-        return {"detail": "If the email exists, a reset code has been sent"}
+        return {"detail": "If the email exists, a reset link has been sent"}
 
-    raw_code = f"{secrets.randbelow(1_000_000):06d}"
-    token_hash = hash_token(raw_code)
-    expires_at = datetime.now(timezone.utc) + timedelta(minutes=15)
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = hash_token(raw_token)
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
     await reset_repo.create(user.id, token_hash, expires_at)
 
-    # Send 6-digit reset code in email; frontend will POST it in body (not URL)
+    # Send raw token in email; frontend will POST it in body (not URL)
     reset_url = f"{settings.frontend_url}/auth/reset-password"
-    await email_service.send_password_reset(user.email, reset_url, expires_at.isoformat(), raw_code)
+    await email_service.send_password_reset(user.email, reset_url, expires_at.isoformat(), raw_token)
 
-    return {"detail": "If the email exists, a reset code has been sent"}
+    return {"detail": "If the email exists, a reset link has been sent"}
 
 
 # Issue 48 (D-10): Resolved duplicate /password/reset routes.
@@ -626,18 +626,18 @@ async def confirm_password_reset(
     reset_repo = PasswordResetTokenRepository(db)
     refresh_repo = RefreshTokenRepository(db)
 
-    token_hash = hash_token(request.token.strip())
+    token_hash = hash_token(request.token)
     reset_token = await reset_repo.get_by_hash(token_hash)
     if not reset_token:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid or expired reset code",
+            detail="Invalid or expired reset token",
         )
 
     if reset_token.expires_at < datetime.now(timezone.utc):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Reset code expired",
+            detail="Reset token expired",
         )
 
     user = await user_repo.get_by_id(reset_token.user_id)

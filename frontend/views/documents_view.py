@@ -93,6 +93,16 @@ def render_documents_view(client: ApiClient, flags: RoleFlags) -> None:
         st.info("No authorized documents match the current filters.")
         return
 
+    if flags.is_tenant_admin:
+        _render_bulk_delete_controls(
+            client=client,
+            documents=documents,
+            total=total,
+            folder_map=folder_map,
+            selected_folder=selected_folder,
+            selected_status=selected_status,
+        )
+
     for doc in documents:
         doc_id = doc["id"]
         label = (
@@ -134,6 +144,110 @@ def render_documents_view(client: ApiClient, flags: RoleFlags) -> None:
             if flags.is_tenant_admin:
                 st.divider()
                 _render_admin_doc_controls(client, doc, folders, folder_map, groups, members)
+
+
+def _render_bulk_delete_controls(
+    client: ApiClient,
+    documents: list[dict],
+    total: int,
+    folder_map: dict[str, str],
+    selected_folder: str,
+    selected_status: str,
+) -> None:
+    doc_labels = {
+        d["id"]: f"{d['title']} ({d['filename']}) — {folder_map.get(d.get('folder_id'), 'Root')}"
+        for d in documents
+    }
+    with st.expander("Bulk Delete Documents", expanded=False):
+        select_all_page = st.checkbox(
+            f"Select all on this page ({len(documents)})",
+            key="bulk_del_select_page",
+        )
+        if select_all_page:
+            target_ids = [d["id"] for d in documents]
+        else:
+            target_ids = st.multiselect(
+                "Select documents to delete",
+                options=[d["id"] for d in documents],
+                format_func=lambda did: doc_labels.get(did, did),
+                key="bulk_del_multiselect",
+            )
+
+        c1, c2 = st.columns(2)
+        if c1.button(
+            f"Delete Selected ({len(target_ids)})",
+            type="primary",
+            disabled=not target_ids,
+            key="bulk_del_selected_btn",
+        ):
+            deleted = 0
+            errors: list[str] = []
+            with client.pooled():
+                for did in target_ids:
+                    try:
+                        client.delete_document(did)
+                        deleted += 1
+                    except ApiError as exc:
+                        errors.append(f"{doc_labels.get(did, did)}: {exc.detail}")
+            if errors:
+                st.warning(
+                    f"Deleted {deleted} document(s); {len(errors)} failed: "
+                    f"{'; '.join(errors[:5])}"
+                )
+            else:
+                st.success(f"Deleted {deleted} document(s).")
+            st.rerun()
+
+        confirm_all = c2.checkbox(
+            f"Confirm delete ALL ({total}) matching filter",
+            key="bulk_del_confirm_all",
+        )
+        if c2.button(
+            f"Delete All ({total})",
+            disabled=not confirm_all,
+            key="bulk_del_all_btn",
+        ):
+            all_ids: list[str] = []
+            skip = 0
+            page_limit = 100
+            try:
+                with client.pooled():
+                    while True:
+                        resp = client.list_documents(
+                            skip=skip,
+                            limit=page_limit,
+                            folder_id=None if selected_folder == "all" else selected_folder,
+                            status=selected_status,
+                        )
+                        batch = resp.get("documents", [])
+                        if not batch:
+                            break
+                        all_ids.extend(d["id"] for d in batch)
+                        if len(batch) < page_limit:
+                            break
+                        skip += page_limit
+
+                    deleted = 0
+                    errors = []
+                    for did in all_ids:
+                        try:
+                            client.delete_document(did)
+                            deleted += 1
+                        except ApiError as exc:
+                            errors.append(f"{did}: {exc.detail}")
+            except ApiError as exc:
+                st.error(f"Could not list documents ({exc.status_code}): {exc.detail}")
+                return
+
+            if errors:
+                st.warning(
+                    f"Deleted {deleted} document(s); {len(errors)} failed: "
+                    f"{'; '.join(errors[:5])}"
+                )
+            else:
+                st.success(f"Deleted {deleted} document(s).")
+            st.session_state["doc_page"] = 0
+            st.rerun()
 
 
 def _render_upload_section(

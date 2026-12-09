@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import secrets
 from contextlib import suppress
@@ -8,7 +9,7 @@ from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Optional
 from uuid import UUID, uuid4
 
-from sqlalchemy import event, select
+from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -47,7 +48,6 @@ class DocumentService:
         return folder
 
     async def check_duplicate(self, tenant_id: UUID, sha256: str) -> Optional[Document]:
-        from sqlalchemy import select
         stmt = select(Document).where(
             Document.tenant_id == tenant_id,
             Document.sha256 == sha256,
@@ -55,6 +55,35 @@ class DocumentService:
         )
         result = await self.db.execute(stmt)
         return result.scalar_one_or_none()
+
+    async def check_duplicate_filename(
+        self,
+        tenant_id: UUID,
+        filename: str,
+        folder_id: Optional[UUID],
+    ) -> Optional[Document]:
+        folder_filter = (
+            Document.folder_id == folder_id
+            if folder_id is not None
+            else Document.folder_id.is_(None)
+        )
+        stmt = select(Document).where(
+            Document.tenant_id == tenant_id,
+            folder_filter,
+            func.lower(Document.filename) == filename.strip().lower(),
+            Document.deleted_at.is_(None),
+        )
+        result = await self.db.execute(stmt)
+        return result.scalar_one_or_none()
+
+    @staticmethod
+    def _compute_sha256(file_obj: BinaryIO) -> str:
+        pos = file_obj.tell()
+        hasher = hashlib.sha256()
+        while chunk := file_obj.read(65536):
+            hasher.update(chunk)
+        file_obj.seek(pos)
+        return hasher.hexdigest()
 
     async def create_document(
         self,
@@ -71,6 +100,17 @@ class DocumentService:
         if folder is not None:
             effective_sensitivity = await PolicyEvaluator(self.db).get_effective_folder_sensitivity(folder.id)
 
+        existing_by_name = await self.check_duplicate_filename(tenant_id, filename, folder_id)
+        if existing_by_name:
+            raise ValueError(
+                f"Document with filename '{filename}' already exists in this folder: {existing_by_name.id}"
+            )
+
+        pre_sha256 = self._compute_sha256(file_obj)
+        existing_by_hash = await self.check_duplicate(tenant_id, pre_sha256)
+        if existing_by_hash:
+            raise ValueError(f"Document with same content already exists: {existing_by_hash.id}")
+
         document_id = uuid4()
         storage_key, total_size, sha256 = await asyncio.to_thread(
             storage_service.save_file,
@@ -82,9 +122,6 @@ class DocumentService:
         )
 
         try:
-            existing = await self.check_duplicate(tenant_id, sha256)
-            if existing:
-                raise ValueError(f"Document with same content already exists: {existing.id}")
 
             document = await self.doc_repo.create(
                 document_id=document_id,

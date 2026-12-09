@@ -447,15 +447,15 @@ class TestDocumentServiceStorageUnit:
     """Unit tests for DocumentService storage cleanup & transaction boundaries (no DB required)."""
 
     @pytest.mark.asyncio
-    async def test_duplicate_upload_cleans_up_stored_file(self) -> None:
+    async def test_duplicate_upload_skips_storage_write(self) -> None:
         from io import BytesIO
         mock_db = AsyncMock(spec=AsyncSession)
         service = DocumentService(mock_db)
         service.validate_folder = AsyncMock(return_value=None)
+        service.check_duplicate_filename = AsyncMock(return_value=None)
         service.check_duplicate = AsyncMock(return_value=MagicMock(id=uuid4()))
 
         with patch("app.services.document.storage_service") as mock_storage:
-            mock_storage.save_file.return_value = ("t/d/d.txt", 4, "a" * 64)
             with pytest.raises(ValueError, match="already exists"):
                 await service.create_document(
                     tenant_id=uuid4(),
@@ -466,7 +466,31 @@ class TestDocumentServiceStorageUnit:
                     size_bytes=4,
                 )
 
-            mock_storage.delete_file.assert_called_once_with("t/d/d.txt")
+            mock_storage.save_file.assert_not_called()
+            mock_storage.delete_file.assert_not_called()
+            mock_db.commit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_duplicate_filename_in_same_folder_skips_storage_write(self) -> None:
+        from io import BytesIO
+        mock_db = AsyncMock(spec=AsyncSession)
+        service = DocumentService(mock_db)
+        service.validate_folder = AsyncMock(return_value=None)
+        service.check_duplicate_filename = AsyncMock(return_value=MagicMock(id=uuid4()))
+
+        with patch("app.services.document.storage_service") as mock_storage:
+            with pytest.raises(ValueError, match="filename 'test.txt' already exists"):
+                await service.create_document(
+                    tenant_id=uuid4(),
+                    owner_id=uuid4(),
+                    file_obj=BytesIO(b"different data"),
+                    filename="test.txt",
+                    mime_type="text/plain",
+                    size_bytes=14,
+                )
+
+            mock_storage.save_file.assert_not_called()
+            mock_storage.delete_file.assert_not_called()
             mock_db.commit.assert_not_called()
 
     @pytest.mark.asyncio
@@ -475,6 +499,7 @@ class TestDocumentServiceStorageUnit:
         mock_db = AsyncMock(spec=AsyncSession)
         service = DocumentService(mock_db)
         service.validate_folder = AsyncMock(return_value=None)
+        service.check_duplicate_filename = AsyncMock(return_value=None)
         service.check_duplicate = AsyncMock(return_value=None)
         service.doc_repo.create = AsyncMock(return_value=MagicMock(id=uuid4()))
         service.job_repo.create = AsyncMock(side_effect=RuntimeError("job insert failed"))
@@ -505,6 +530,7 @@ class TestDocumentServiceStorageUnit:
         mock_db = AsyncMock(spec=AsyncSession)
         service = DocumentService(mock_db)
         service.validate_folder = AsyncMock(return_value=None)
+        service.check_duplicate_filename = AsyncMock(return_value=None)
         service.check_duplicate = AsyncMock(return_value=None)
         service.doc_repo.create = AsyncMock(side_effect=RuntimeError("db insert failed"))
 
@@ -529,6 +555,7 @@ class TestDocumentServiceStorageUnit:
         mock_db = AsyncMock(spec=AsyncSession)
         service = DocumentService(mock_db)
         service.validate_folder = AsyncMock(return_value=None)
+        service.check_duplicate_filename = AsyncMock(return_value=None)
         service.check_duplicate = AsyncMock(return_value=None)
         service.doc_repo.create = AsyncMock(return_value=MagicMock(id=uuid4()))
         service.job_repo.create = AsyncMock(side_effect=RuntimeError("job insert failed"))
@@ -656,6 +683,7 @@ class TestDocumentServiceStorageUnit:
         service = DocumentService(mock_db)
         t_id, u_id, d_id = uuid4(), uuid4(), uuid4()
         service.validate_folder = AsyncMock(return_value=None)
+        service.check_duplicate_filename = AsyncMock(return_value=None)
         service.check_duplicate = AsyncMock(return_value=None)
 
         fake_doc = MagicMock(
