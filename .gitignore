@@ -25,5 +25,6 @@ backend/storage/*
 # OS
 .DS_Store
 Thumbs.db
-
 storage/*
+rag/ingestion/output/
+rag/tests/output/

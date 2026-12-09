@@ -8,24 +8,38 @@ dependencies = [
     "asyncpg>=0.32.0",
     "boto3>=1.35.0",
     "email-validator>=2.3.0",
+    "faiss-cpu>=1.16.0",
+    "faker>=40.44.0",
     "fastapi>=0.162.0",
+    "git-filter-repo>=2.47.0",
     "httpx>=0.28.1",
+    "llama-index-core>=0.14.25",
     "pgvector>=0.5.1",
     "pwdlib[argon2]>=0.3.1",
     "pydantic-settings>=2.15.0",
     "pyjwt>=2.15.1",
+    "pymupdf>=1.28.2",
+    "python-docx>=1.2.0",
+    "python-dotenv>=1.2.4",
     "python-multipart>=0.0.32",
+    "rank-bm25>=0.2.2",
     "redis>=5.0.0",
+    "requests>=2.34.2",
+    "sentence-transformers>=6.3.0",
     "slowapi>=0.1.9",
     "sqlalchemy>=2.0.57",
     "streamlit>=1.40.0",
+    "tiktoken>=0.14.0",
     "uvicorn[standard]>=0.54.0",
 ]
 
 [dependency-groups]
 dev = [
+    "langchain-core>=1.7.7",
+    "langchain-openai>=1.7.4",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.4.1.post1",
+    "ragas>=0.4.4",
     "ruff>=0.17.3",
 ]
 
