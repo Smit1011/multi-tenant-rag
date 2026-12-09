@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable, Optional, Sequence
 from uuid import UUID
 
-from sqlalchemy import and_, not_, or_, select
+from sqlalchemy import and_, func, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.chunk import Chunk
@@ -32,22 +32,16 @@ class RetrievalService:
         self.db = db
         self.policy = PolicyEvaluator(db)
 
-    async def query_candidate_chunks(
-        self,
-        identity: IdentityContext,
-        limit: int = 50,
-    ) -> list[tuple[Chunk, Document]]:
-        """Query tenant-scoped, clearance-filtered, non-deleted candidate chunks from DB."""
-        if not identity.is_active or identity.membership_status != "active":
-            return []
-
+    async def _build_acl_conditions(self, identity: IdentityContext) -> list:
+        """Build shared SQL-level ACL, tenant, and child-chunk pre-filter conditions."""
         user_group_ids = await self.policy._get_user_group_ids(
             identity.user_id, identity.tenant_id
         )
 
-        # SQL-level pre-filtering: tenant, readiness, clearance, and explicit user deny
         conditions = [
             Chunk.tenant_id == identity.tenant_id,
+            Chunk.is_parent.is_(False),
+            Chunk.embedding.is_not(None),
             Document.tenant_id == identity.tenant_id,
             Document.deleted_at.is_(None),
             Document.status == DocumentStatus.ready.value,
@@ -55,7 +49,6 @@ class RetrievalService:
             not_(Chunk.denied_users.contains([identity.user_id])),
         ]
 
-        # Positive ACL pre-filter (unless tenant admin, who still gets checked by PolicyEvaluator)
         is_admin = any(r in ("admin", "owner") for r in (identity.roles or []))
         if not is_admin:
             allow_clauses = [Chunk.allowed_users.contains([identity.user_id])]
@@ -65,6 +58,18 @@ class RetrievalService:
                 allow_clauses.append(Chunk.allowed_roles.overlap(identity.roles))
             conditions.append(or_(*allow_clauses))
 
+        return conditions
+
+    async def query_candidate_chunks(
+        self,
+        identity: IdentityContext,
+        limit: int = 50,
+    ) -> list[tuple[Chunk, Document]]:
+        """Query tenant-scoped, clearance-filtered, non-deleted candidate chunks from DB."""
+        if not identity.is_active or identity.membership_status != "active":
+            return []
+
+        conditions = await self._build_acl_conditions(identity)
         stmt = (
             select(Chunk, Document)
             .join(Document, Document.id == Chunk.document_id)
@@ -73,6 +78,78 @@ class RetrievalService:
         )
         result = await self.db.execute(stmt)
         return list(result.all())
+
+    async def hybrid_search_parents(
+        self,
+        identity: IdentityContext,
+        query_text: str,
+        query_embedding: list[float],
+        k: int = 10,
+        candidate_limit: int = 25,
+        rrf_k: int = 60,
+    ) -> list[AuthorizedChunk]:
+        """Run ACL-filtered pgvector + tsvector RRF search on child chunks and deduplicate by parent_id."""
+        if not identity.is_active or identity.membership_status != "active":
+            return []
+
+        conditions = await self._build_acl_conditions(identity)
+
+        vec_stmt = (
+            select(Chunk, Document)
+            .join(Document, Document.id == Chunk.document_id)
+            .where(and_(*conditions))
+            .order_by(Chunk.embedding.cosine_distance(query_embedding))
+            .limit(candidate_limit)
+        )
+        vec_rows = list((await self.db.execute(vec_stmt)).all())
+
+        ts_query = func.websearch_to_tsquery("english", query_text)
+        lex_stmt = (
+            select(Chunk, Document)
+            .join(Document, Document.id == Chunk.document_id)
+            .where(and_(*conditions, Chunk.tsv.is_not(None), Chunk.tsv.op("@@")(ts_query)))
+            .order_by(func.ts_rank_cd(Chunk.tsv, ts_query).desc())
+            .limit(candidate_limit)
+        )
+        lex_rows = list((await self.db.execute(lex_stmt)).all())
+
+        rrf_scores: dict[UUID, float] = {}
+        pair_by_id: dict[UUID, tuple[Chunk, Document]] = {}
+        for rank, (chunk, doc) in enumerate(vec_rows, start=1):
+            rrf_scores[chunk.id] = rrf_scores.get(chunk.id, 0.0) + 1.0 / (rrf_k + rank)
+            pair_by_id[chunk.id] = (chunk, doc)
+        for rank, (chunk, doc) in enumerate(lex_rows, start=1):
+            rrf_scores[chunk.id] = rrf_scores.get(chunk.id, 0.0) + 1.0 / (rrf_k + rank)
+            pair_by_id[chunk.id] = (chunk, doc)
+
+        ranked_candidates = [
+            (pair_by_id[cid][0], pair_by_id[cid][1], score)
+            for cid, score in sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True)
+        ]
+        authorized = await self.filter_authorized_chunks(identity, ranked_candidates)
+
+        # Resolve child -> parent content and deduplicate by parent_id
+        parent_ids = [a.chunk.parent_id for a in authorized if a.chunk.parent_id is not None]
+        parents_by_id: dict[UUID, Chunk] = {}
+        if parent_ids:
+            p_rows = (
+                await self.db.execute(select(Chunk).where(Chunk.id.in_(parent_ids)))
+            ).scalars().all()
+            parents_by_id = {p.id: p for p in p_rows}
+
+        deduped: list[AuthorizedChunk] = []
+        seen_parents: set[UUID] = set()
+        for item in authorized:
+            pid = item.chunk.parent_id or item.chunk.id
+            if pid in seen_parents:
+                continue
+            seen_parents.add(pid)
+            resolved_chunk = parents_by_id.get(pid, item.chunk)
+            deduped.append(AuthorizedChunk(chunk=resolved_chunk, document=item.document, score=item.score))
+            if len(deduped) >= k:
+                break
+
+        return deduped
 
     async def filter_authorized_chunks(
         self,

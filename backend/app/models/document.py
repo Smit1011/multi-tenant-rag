@@ -19,6 +19,7 @@ from app.db.base import Base
 
 
 class DocumentStatus(str, PyEnum):
+    uploaded = "uploaded"
     pending = "pending"
     processing = "processing"
     ready = "ready"
@@ -70,6 +71,9 @@ class Document(Base):
         String(20), nullable=False, default=DocumentStatus.pending.value
     )
     acl_version: Mapped[int] = mapped_column(nullable=False, default=1)
+    batch_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True, index=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

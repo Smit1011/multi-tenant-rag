@@ -87,6 +87,35 @@ Expires: {expires_at}
 """
         await self.provider.send(to, subject, html, text)
 
+    async def send_ingestion_complete(
+        self,
+        to: str,
+        batch_id: str,
+        ready_count: int,
+        failed_count: int,
+    ) -> None:
+        safe_batch = html_lib.escape(batch_id)
+        subject = "Dataset Ingestion Complete"
+        html = f"""
+        <html>
+            <body>
+                <h2>Dataset Ingestion Complete</h2>
+                <p>Your dataset batch (<code>{safe_batch}</code>) has finished processing and is ready for querying.</p>
+                <ul>
+                    <li>Ready documents: <strong>{ready_count}</strong></li>
+                    <li>Failed documents: <strong>{failed_count}</strong></li>
+                </ul>
+            </body>
+        </html>
+        """
+        text = (
+            f"Dataset Ingestion Complete\n"
+            f"Batch: {batch_id}\n"
+            f"Ready documents: {ready_count}\n"
+            f"Failed documents: {failed_count}\n"
+        )
+        await self.provider.send(to, subject, html, text)
+
 
 def _sanitize_email_error(exc: Exception, raw_url: str) -> str:
     """Return bounded error string guaranteed not to leak raw invite tokens."""

@@ -1,7 +1,10 @@
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List
+from typing import List, Optional
+
 
 @dataclass
 class Section:
@@ -9,11 +12,14 @@ class Section:
     content: str
     char_start: int
     char_end: int
+    page: Optional[int] = None
+
 
 @dataclass
 class ParsedDocument:
     filename: str
     sections: List[Section]
+
 
 class Parser(ABC):
     @abstractmethod
@@ -24,8 +30,29 @@ class Parser(ABC):
     def supported_extensions(self) -> List[str]:
         pass
 
-def get_parser(extension: str) -> Parser:
+
+_MIME_TO_EXT = {
+    "text/markdown": ".md",
+    "text/x-markdown": ".md",
+    "application/pdf": ".pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "text/plain": ".txt",
+}
+
+
+def get_parser(extension_or_mime: str) -> Parser:
+    from .docx_parser import DOCXParser
     from .md_parser import MDParser
-    if extension.lower() in ('.md', '.markdown'):
+    from .pdf_parser import PDFParser
+    from .txt_parser import TXTParser
+
+    key = _MIME_TO_EXT.get(extension_or_mime.lower(), extension_or_mime.lower())
+    if key in (".md", ".markdown"):
         return MDParser()
-    raise ValueError(f"No parser for extension: {extension}")
+    if key == ".pdf":
+        return PDFParser()
+    if key == ".docx":
+        return DOCXParser()
+    if key == ".txt":
+        return TXTParser()
+    raise ValueError(f"No parser for extension or MIME type: {extension_or_mime}")

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import time
+
 import streamlit as st
 
 from frontend.api_client import ApiClient, ApiError
-from frontend.bulk_import import bulk_import_zip, parse_acl_map
+from frontend.bulk_import import parse_acl_map
 from frontend.config import config
 from frontend.state import RoleFlags
 
@@ -230,49 +232,56 @@ def _render_bulk_import_section(client: ApiClient, folders: list[dict]) -> None:
     )
 
     if st.button(
-        "Import Folder & Apply Sensitivities",
+        "Upload & Unzip Dataset",
         type="primary",
         disabled=zip_file is None or acl_json is None,
-        key="bulk_import_submit_btn",
+        key="two_stage_upload_btn",
     ):
         if zip_file is None or acl_json is None:
             return
         try:
-            acl_map = parse_acl_map(acl_json.getvalue())
+            parse_acl_map(acl_json.getvalue())
         except Exception as exc:
-            st.error(f"Invalid documents_acl_map.json: {exc}")
+            st.error(f"Invalid acl_map.json: {exc}")
             return
 
+        with st.spinner("Uploading and unzipping dataset to storage..."):
+            try:
+                res = client.upload_dataset_zip(
+                    zip_bytes=zip_file.getvalue(),
+                    zip_name=zip_file.name,
+                    acl_bytes=acl_json.getvalue(),
+                    acl_name=acl_json.name,
+                )
+                st.session_state["active_dataset_batch_id"] = res["batch_id"]
+                st.success("Upload and unzip complete! Click 'Start Ingestion' below to begin.")
+            except ApiError as exc:
+                st.error(f"Dataset upload failed: {exc}")
+
+    active_batch_id = st.session_state.get("active_dataset_batch_id")
+    if active_batch_id:
         try:
-            existing_groups = client.list_groups(limit=100).get("groups", [])
+            bstat = client.get_batch_status(active_batch_id)
         except ApiError:
-            existing_groups = []
+            bstat = {"status": "uploaded", "percent": 0}
 
-        progress_bar = st.progress(0, text="Starting bulk import...")
+        batch_status = bstat.get("status", "uploaded")
+        pct = int(bstat.get("percent", 0))
 
-        def _on_progress(current: int, total: int, rel_path: str) -> None:
-            pct = int((current / max(total, 1)) * 100)
-            progress_bar.progress(pct, text=f"Importing ({current}/{total}): {rel_path}")
-
-        res = bulk_import_zip(
-            client=client,
-            zip_bytes=zip_file.getvalue(),
-            acl_map=acl_map,
-            existing_folders=folders,
-            existing_groups=existing_groups,
-            progress_cb=_on_progress,
-        )
-        progress_bar.empty()
-        st.success(
-            f"Bulk import finished — Uploaded: **{res.uploaded}**, "
-            f"Departments created: **{res.departments_created}**, "
-            f"ACLs applied: **{res.acls_applied}**, "
-            f"Skipped: **{res.skipped}**, Failed: **{res.failed}**."
-        )
-        if res.errors:
-            with st.expander(f"Import warnings / errors ({len(res.errors)})", expanded=True):
-                for err in res.errors[:50]:
-                    st.write(f"- {err}")
+        if batch_status == "uploaded":
+            if st.button("Start Ingestion", type="primary", key="two_stage_run_btn"):
+                try:
+                    client.run_ingestion_batch(active_batch_id)
+                    st.rerun()
+                except ApiError as exc:
+                    st.error(f"Failed to start ingestion: {exc}")
+        elif batch_status in ("queued", "processing"):
+            st.progress(pct / 100.0, text=f"Embedding Progress: {pct}%")
+            time.sleep(2)
+            st.rerun()
+        elif batch_status in ("completed", "completed_with_errors"):
+            st.progress(1.0, text="Embedding Progress: 100%")
+            st.success("Ingestion complete (100%). Email notification sent.")
 
 
 def _render_folder_management(

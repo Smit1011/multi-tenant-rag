@@ -339,6 +339,30 @@ class ApiClient:
     def reprocess_document(self, document_id: str | UUID) -> dict[str, Any]:
         return self._request("POST", f"/documents/{document_id}/reprocess").json()
 
+    def upload_dataset_zip(
+        self,
+        zip_bytes: bytes,
+        zip_name: str,
+        acl_bytes: bytes,
+        acl_name: str = "acl_map.json",
+    ) -> dict[str, Any]:
+        files = {
+            "zip_file": (zip_name, zip_bytes, "application/zip"),
+            "acl_map_file": (acl_name, acl_bytes, "application/json"),
+        }
+        return self._request(
+            "POST",
+            "/documents/datasets/upload",
+            files=files,
+            timeout=config.query_timeout_seconds,
+        ).json()
+
+    def run_ingestion_batch(self, batch_id: str | UUID) -> dict[str, Any]:
+        return self._request("POST", f"/documents/batches/{batch_id}/run").json()
+
+    def get_batch_status(self, batch_id: str | UUID) -> dict[str, Any]:
+        return self._request("GET", f"/documents/batches/{batch_id}/status").json()
+
     def download_document(self, document_id: str | UUID) -> tuple[bytes, str]:
         resp = self._request(
             "GET",

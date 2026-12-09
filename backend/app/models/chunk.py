@@ -6,6 +6,7 @@ from enum import Enum as PyEnum
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -15,7 +16,7 @@ from sqlalchemy import (
     func,
 )
 from pgvector.sqlalchemy import Vector
-from sqlalchemy.dialects.postgresql import ARRAY, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, TSVECTOR, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -55,9 +56,17 @@ class Chunk(Base):
     section: Mapped[str | None] = mapped_column(String(500), nullable=True)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    embedding: Mapped[list[float]] = mapped_column(
-        Vector(2560), nullable=False, comment="Qwen3-Embedding-4B, 2560 dimensions"
+    embedding: Mapped[list[float] | None] = mapped_column(
+        Vector(2560), nullable=True, comment="Qwen3-Embedding-4B, 2560 dimensions (NULL for parent/pending)"
     )
+    parent_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("chunks.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    is_parent: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    tsv: Mapped[str | None] = mapped_column(TSVECTOR, nullable=True)
     allowed_roles: Mapped[list[str]] = mapped_column(ARRAY(String(50)), nullable=False, default=list)
     allowed_groups: Mapped[list[uuid.UUID]] = mapped_column(
         ARRAY(UUID(as_uuid=True)), nullable=False, default=list
@@ -101,6 +110,11 @@ class Chunk(Base):
         Index(
             "ix_chunks_denied_users_gin",
             "denied_users",
+            postgresql_using="gin",
+        ),
+        Index(
+            "ix_chunks_tsv_gin",
+            "tsv",
             postgresql_using="gin",
         ),
         CheckConstraint("sensitivity >= 0 AND sensitivity <= 3", name="ck_chunks_sensitivity_range"),
