@@ -47,9 +47,9 @@ hash-chained, append-only audit log. No cross-tenant or cross-role leakage by de
 | Terminal | Command |
 |---|---|
 | 1 | PostgreSQL system service (pgAdmin manages it). Enable `CREATE EXTENSION vector;` |
-| 2 | `uvicorn app.main:app --reload --host 0.0.0.0 --port 8000` (run from `backend/`) |
-| 3 | `python -m app.workers.ingestion_worker` (from `backend/`) |
-| 4 | `streamlit run frontend/streamlit_app.py --server.address 0.0.0.0` (from repo root) |
+| 2 | `PYTHONPATH=backend .venv/bin/uvicorn app.main:app --reload --host 0.0.0.0 --port 8000` (from repo root) |
+| 3 | `PYTHONPATH=backend .venv/bin/python -m app.workers.ingestion_worker` (from repo root) |
+| 4 | `PYTHONPATH=. .venv/bin/streamlit run frontend/app.py --server.port 8501` (from repo root) |
 
 Remote access notes:
 - `postgresql.conf`: `listen_addresses = '*'`; `pg_hba.conf`: allow LAN subnet.
@@ -115,7 +115,7 @@ Rules: random tokens, hash at rest, optional email bind, revocable (`invite.revo
 ```
 {tenant_uuid}/{document_uuid}/{document_uuid}.{ext}
 ```
-- Local root: `backend/storage/{tenant_uuid}/{document_uuid}/{document_uuid}.{ext}`.
+- Local root: `storage/{tenant_uuid}/{document_uuid}/{document_uuid}.{ext}` (relative to repo root `multi-tenant-rag/`).
 - Strict 3-segment UUID key validation on all operations, atomic no-overwrite writes (`os.link`), orphaned-object cleanup on duplicate/DB failure, post-commit deletion (`after_commit`/`after_rollback`), `asyncio.to_thread()` offloading for sync storage I/O, `StreamingResponse` downloads, worker temp-file materialization/cleanup (`prepare_document_for_rag`), and dry-run/idempotent `backend/scripts/migrate_local_to_r2.py`.
 
 ## 9. API surface (implemented in B0-B2)
@@ -151,13 +151,13 @@ Rules: random tokens, hash at rest, optional email bind, revocable (`invite.revo
 - B7 (5–8d): security test suite, runbook, OpenAPI, release candidate.
 MVP = B0–B5 + canary tests. Total ~9–12 weeks solo.
 
-## 12. Streamlit pages
-- Login / invite accept / logout / tenant switch.
-- Dashboard.
-- Documents: upload, list, ingestion status, authorized download.
-- Chat: query + citations/source metadata.
-- Admin: members, groups, invites, document ACLs.
-- Audit viewer (permission-gated).
+## 12. Streamlit pages (`frontend/`)
+- Login / Reset Password (`auth_view.py`; direct `?invite_token=...` links open registration directly).
+- Dashboard & Tenant Switch (`dashboard_view.py`, `components/sidebar.py`).
+- Documents (`documents_view.py`, `bulk_import.py`): single upload with Allowed Departments / auto-match ACL, Option B Bulk Import (`.zip` + `documents_acl_map.json` with `ApiClient.pooled()` + `ThreadPoolExecutor(max_workers=BULK_IMPORT_WORKERS)` default `3`, Level 0 shared across departments, Level 1–3 dept-only), folder management (cascading soft-delete), download, and Department/Member ACL dropdowns.
+- Chat (`chat_view.py`): query + citations/source metadata (ready for `feat/rag-module`).
+- Admin & Platform (`admin_view.py`, `platform_view.py`): members (with department column), departments (1 active dept per user per tenant), invites, and superadmin tenant management.
+- Audit viewer (`audit_view.py` / admin-gated).
 Rules: server-side authz only; UI hiding is cosmetic; never expose refresh tokens in browser state/logs.
 
 ## 13. Security tests (definition of done)
@@ -182,11 +182,10 @@ backend/
     cli/         superadmin.py (bootstrap)
     middleware/
     audit/
-  storage/
-frontend/        streamlit_app.py, pages/, api_client.py
-tests/           unit, integration, security
-docs/            threat-model, architecture, erd, api, decisions
-project_file/    backend_memory.md (this file)
+frontend/        app.py, api_client.py, bulk_import.py, config.py, state.py, components/, views/
+storage/         active local document storage (gitignored; see note on previously tracked files)
+tests/           unit, integration, security, test_b6_frontend_smoke.py
+project_file/    backend_memory.md (this file), DATABASE_DESIGN.md
 ```
 
 ## 15. Risks / watch-outs
@@ -206,6 +205,11 @@ project_file/    backend_memory.md (this file)
 - B3 COMPLETE: upload + storage, document APIs, durable jobs (`FOR UPDATE SKIP LOCKED`), worker skeleton, retries.
 - B4 COMPLETE: PostgreSQL RLS & `FORCE ROW LEVEL SECURITY` verified (46 policies on 12 tenant-scoped tables, fail-closed `app.current_tenant_id()`, NULL-tenant invites restricted to `rag_platform`); `db/safety.py` & `alembic/env.py` test-DB guards (`multi_tenant_rag_test`); `platform_engine` / `platform_session_factory` (`rag_platform`); transaction-local `set_tenant_context` ordering; ACL/policy engine (`PolicyEvaluator`: deny-overrides-allow, default-deny, tenant isolation, active membership, ancestor folder sensitivity inheritance, clearance checks, deterministic role/group matching, owner/admin cannot override explicit deny); `acl_version` + cache invalidation; `RetrievalService` pre-rerank/pre-LLM ACL filtering + post-retrieval TOCTOU recheck; and all 80 issues (Sections A–G in `resources/issues.md`) completed and verified via unit tests and live pgAdmin RLS checks.
 - B5 COMPLETE / HARDENED: append-only hash-chained audit logging (`document.uploaded`, `document.updated`, `document.downloaded`, `document.reprocessed`, `document.deleted`, `document.acl_updated`, `document.acl_deleted`, `token.reuse_detected`, `user.password_changed`, `user.password_reset_confirmed`), admin-only document/folder/ACL endpoints, ACL-filtered `list_documents` pagination & batch folder lookup, pure ASGI `RequestIdMiddleware` + `SlowAPIASGIMiddleware` (resolving `asyncpg` cleanup race), `pwdlib` Argon2id alignment, 15-min access tokens, rotating hashed refresh tokens, production config startup validation, tenant-scoped worker with `rolsuper`/`rolbypassrls` guard, safe retries, chunk metadata inheritance, cascading soft-delete cleanup, **invite email delivery & workflow hardening** (`b5a1c2d3e4f5`), and **Stage 1–2.2 Cloudflare R2 storage abstraction** (`STORAGE_PROVIDER=local` active default, `R2StorageBackend` + `migrate_local_to_r2.py` ready).
+- B6 & HANDOFF COMPLETE (merged `feature/backend-auth` into `main` at `27b14f1`):
+  - **Streamlit Frontend (`frontend/`):** Complete B6 UI + `ApiClient.pooled()` connection pooling + concurrent streaming Option B Bulk Import (`BULK_IMPORT_WORKERS=3`), single-upload department auto-ACL, Department/Member ACL dropdowns, and streamlined Sign In (`Login` + `Reset Password`, with `?invite_token=...` link support).
+  - **Backend RLS & Lifecycle Fixes:** Replaced `db.commit()` + `db.refresh()` with `db.flush()` in `groups.py` and `group_members.py` (preventing `InvalidRequestError` under transaction-local `app.tenant_id` RLS); enforced one active department per user per tenant (`409 Conflict`); populated `full_name`/`email`/`department` in member listings; updated `delete_folder` to cascade soft-delete subfolders and active documents via `DocumentService.delete_document`.
+  - **Cleanup & Config Sync:** Removed unused debug/reset scripts (`backend/check_db.py`, `clean_db.py`, `debug_db*.py`, `reset_db*.py`), empty `backend/docs/` & `backend/tests/`, `docs/`, `test_failures.txt`, and stale `backend/storage/`; synced `.env` and `.env.example` (`REDIS_URL`, `DATABASE_MIGRATION_URL`, `SMTP_START_TLS=true`, `FRONTEND_*_TIMEOUT`, `BULK_IMPORT_WORKERS`).
+  - **RAG Handoff Status:** Core backend work is complete and on `main` for colleague's `feat/rag-module` integration (parsing, chunking, `Qwen3-Embedding-4B` vectors, retrieval, and LLM answering in `ingestion_worker.py` and `query.py`). Remaining optional infra/polish items: Redis running (or `REDIS_URL=memory://` for single-process local dev in `rate_limit.py`), `STORAGE_PROVIDER=r2` cutover when ready, multi-worker ACL cache if scaling `--workers > 1`, and untracking legacy `storage/` files (`git rm -r --cached storage`).
 - Database targets (`192.168.2.231:5432`, PostgreSQL `14.24`):
   - `multi_tenant_rag_candidate` (at `b5a1c2d3e4f5`): **Intended new main database** (not yet cut over; DSN switch requires readiness checks + explicit user approval).
     - Hardening completed in pgAdmin: revoked `PUBLIC` `CONNECT`/`TEMP` (granted `CONNECT` only to `rag_app`, `rag_migrate`, `rag_platform`; `rag_test` has no `CONNECT`); revoked all on `alembic_version` from `rag_app`/`rag_platform`; revoked all public table/sequence grants from `rag_test` and cleared default privileges (`postgres`→`rag_app`, `rag_migrate`→`rag_test`); revoked all on `audit_log` from `rag_platform` and `UPDATE/DELETE/TRUNCATE` on `audit_log` from `rag_app`/`rag_test`.
@@ -302,8 +306,5 @@ python -m pytest tests/ --cov=app --cov-report=term-missing
 ### Known destructive or high-risk code locations (inspect before execution)
 
 - `tests/conftest.py` — guarded via `require_test_database` (verifies `alembic_version` and `pgvector`; uses rolled-back `db` as `rag_test`, `platform_db` via `TEST_DATABASE_PLATFORM_URL` as `rag_platform`, and routes background email sessions to test sessions).
-- `backend/clean_db.py` — reported `Base.metadata.drop_all()`.
-- `backend/reset_db.py` — reported drop/recreate behavior.
-- `backend/reset_db3.py` — reported `DROP SCHEMA public CASCADE`.
-These files must be reviewed and guarded. Do not execute them against `multi_tenant_rag`.
+- *(Removed from repo)* `backend/clean_db.py`, `backend/reset_db.py`, and `backend/reset_db3.py` were deleted during pre-merge cleanup.
 

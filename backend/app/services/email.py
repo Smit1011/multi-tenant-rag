@@ -71,17 +71,17 @@ Expires: {expires_at}
         <html>
             <body>
                 <h2>Password Reset</h2>
-                <p>Your password reset token is:</p>
-                <p style="font-family: monospace; background: #f5f5f5; padding: 10px; border-radius: 4px;">{raw_token}</p>
-                <p>Go to <a href="{reset_url}">{reset_url}</a> and paste this token to reset your password.</p>
-                <p>This token expires on {expires_at}.</p>
+                <p>Your password reset code is:</p>
+                <p style="font-family: monospace; font-size: 24px; font-weight: bold; letter-spacing: 4px; background: #f5f5f5; padding: 12px 16px; border-radius: 4px; display: inline-block;">{raw_token}</p>
+                <p>Go to <a href="{reset_url}">{reset_url}</a> and enter this code to reset your password.</p>
+                <p>This code expires on {expires_at}.</p>
                 <p>If you didn't request this, please ignore this email.</p>
             </body>
         </html>
         """
         text = f"""
 Password Reset
-Your reset token: {raw_token}
+Your reset code: {raw_token}
 Go to: {reset_url}
 Expires: {expires_at}
 """

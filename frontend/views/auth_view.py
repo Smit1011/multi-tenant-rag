@@ -108,26 +108,26 @@ def _render_password_reset_forms(client: ApiClient) -> None:
     st.subheader("Request Password Reset")
     with st.form("forgot_password_form"):
         email = st.text_input("Account Email")
-        req_submitted = st.form_submit_button("Send Reset Email")
+        req_submitted = st.form_submit_button("Send Reset Code")
     if req_submitted:
         if not email.strip():
             st.error("Email is required.")
         else:
             try:
                 res = client.forgot_password(email.strip())
-                st.success(res.get("detail", "If the email exists, a reset link has been sent."))
+                st.success(res.get("detail", "If the email exists, a reset code has been sent."))
             except ApiError as exc:
                 st.error(f"Request failed ({exc.status_code}): {exc.detail}")
 
     st.divider()
     st.subheader("Confirm Password Reset")
     with st.form("confirm_reset_form"):
-        token = st.text_input("Reset Token")
+        token = st.text_input("Reset Code", max_chars=6, placeholder="Enter 6-digit code")
         new_password = st.text_input("New Password (min 8 chars)", type="password")
         confirm_submitted = st.form_submit_button("Reset Password")
     if confirm_submitted:
         if not token.strip() or len(new_password) < 8:
-            st.error("Provide the reset token and a new password (8+ chars).")
+            st.error("Provide the reset code and a new password (8+ chars).")
         else:
             try:
                 res = client.reset_password(token.strip(), new_password)
