@@ -34,9 +34,20 @@ def render_dashboard_view(client: ApiClient, flags: RoleFlags) -> None:
     st.subheader("Document Summary")
 
     try:
-        doc_resp = client.list_documents(skip=0, limit=100)
-        docs = doc_resp.get("documents", [])
-        total = doc_resp.get("total", len(docs))
+        docs: list[dict] = []
+        total = 0
+        skip = 0
+        page_limit = 100
+        with client.pooled():
+            while True:
+                doc_resp = client.list_documents(skip=skip, limit=page_limit)
+                batch = doc_resp.get("documents", [])
+                if skip == 0:
+                    total = doc_resp.get("total", len(batch))
+                docs.extend(batch)
+                if len(batch) < page_limit or len(docs) >= total:
+                    break
+                skip += page_limit
     except ApiError as exc:
         st.error(f"Could not load documents ({exc.status_code}): {exc.detail}")
         return
