@@ -310,7 +310,7 @@ async def _maybe_notify_batch_complete(db, tenant_id: UUID, batch_id: UUID, owne
         return
 
     try:
-        email_svc = EmailService(get_email_provider(), settings.smtp_from_email)
+        email_svc = EmailService(get_email_provider(), settings.smtp_from)
         await email_svc.send_ingestion_complete(
             to=user.email,
             batch_id=str(batch_id),
