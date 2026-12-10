@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
+import sys
 from uuid import UUID, uuid4
 
+import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -9,6 +13,10 @@ from app.api.deps import SYSTEM_TENANT_ID, get_current_user, get_db
 from app.schemas.rag import RagQueryRequest, RagQueryResponse
 from app.services.identity import resolve_identity
 from app.services.retrieval import RetrievalService
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 router = APIRouter(prefix="/query", tags=["query"])
 
@@ -44,26 +52,53 @@ async def query(
             detail="Inactive or unauthorized tenant membership",
         )
 
+    from rag.generation.llm_client import GroqClient
+    from rag.ingestion.embedder import Embedder
+    from rag.retrieval.prompt_builder import build_prompt
+
+    request_id = uuid4()
+    embedder = Embedder()
+    q_vec_np = await asyncio.to_thread(embedder.embed_single, request.question)
+    norm = float(np.linalg.norm(q_vec_np)) or 1.0
+    q_vec = (q_vec_np / norm).tolist()
+
     retrieval_service = RetrievalService(db)
-    candidates = await retrieval_service.query_candidate_chunks(identity)
-    authorized_chunks = await retrieval_service.filter_authorized_chunks(identity, candidates)
+    authorized_chunks = await retrieval_service.hybrid_search_parents(
+        identity, request.question, q_vec, k=10
+    )
+
+    if not authorized_chunks:
+        return RagQueryResponse(
+            answer="I couldn't find a supported answer in the documents available to you.",
+            citations=[],
+            request_id=request_id,
+            conversation_id=request.conversation_id,
+            status="no_results",
+            no_answer_reason="No authorized chunks matched the query",
+        )
+
     rechecked_citations = await retrieval_service.build_authorized_citations(
         identity, authorized_chunks
     )
 
-    request_id = uuid4()
+    context_parts = []
+    for idx, item in enumerate(authorized_chunks, start=1):
+        sec = item.chunk.section or "Section"
+        context_parts.append(f"[{idx}] Document: {item.document.title} | Section: {sec}\n{item.chunk.content}")
+    context = "\n\n---\n\n".join(context_parts)
+    prompt = build_prompt(context, request.question)
+
+    llm_client = GroqClient()
+    full_answer = ""
+    async for token in llm_client.generate(prompt):
+        full_answer += token
 
     return RagQueryResponse(
-        answer="RAG query service is not yet configured. This endpoint provides the contract for the RAG pipeline integration.",
-        citations=[],
+        answer=full_answer.strip() or "I couldn't find a supported answer in the documents available to you.",
+        citations=rechecked_citations,
         request_id=request_id,
         conversation_id=request.conversation_id,
-        status="not_configured",
-        no_answer_reason=(
-            "No authorized documents available"
-            if not rechecked_citations
-            else "RAG service not yet integrated"
-        ),
+        status="ok",
     )
 
 

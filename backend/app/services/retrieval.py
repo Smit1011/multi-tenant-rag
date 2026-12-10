@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Optional, Sequence
 from uuid import UUID
@@ -103,7 +104,11 @@ class RetrievalService:
         )
         vec_rows = list((await self.db.execute(vec_stmt)).all())
 
-        ts_query = func.websearch_to_tsquery("english", query_text)
+        tokens = re.findall(r"\w+", query_text)
+        if tokens:
+            ts_query = func.to_tsquery("english", " | ".join(tokens))
+        else:
+            ts_query = func.websearch_to_tsquery("english", query_text)
         lex_stmt = (
             select(Chunk, Document)
             .join(Document, Document.id == Chunk.document_id)
@@ -173,6 +178,11 @@ class RetrievalService:
 
             doc_res = await self.policy.evaluate_document_access(identity, document)
             if not doc_res.allowed:
+                continue
+
+            is_admin = any(r in ("admin", "owner") for r in (identity.roles or []))
+            if is_admin and identity.user_id not in (chunk.denied_users or []) and chunk.sensitivity <= identity.clearance:
+                authorized.append(AuthorizedChunk(chunk=chunk, document=document, score=score))
                 continue
 
             chunk_res = await self.policy.evaluate_chunk_access(identity, chunk)
