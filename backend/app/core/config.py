@@ -59,6 +59,13 @@ class Settings(BaseSettings):
     r2_secret_access_key: str = ""
     r2_bucket_name: str = ""
     r2_endpoint_url: str = ""
+    r2_region: str = "auto"
+
+    b2_access_key_id: str = ""
+    b2_secret_access_key: str = ""
+    b2_bucket_name: str = ""
+    b2_endpoint_url: str = ""
+    b2_region: str = ""
 
     embedding_dim: int = 2560
     invite_ttl_hours: int = 72
@@ -85,29 +92,52 @@ class Settings(BaseSettings):
             return f"https://{self.r2_account_id.strip()}.r2.cloudflarestorage.com"
         return ""
 
+    @property
+    def resolved_s3_access_key_id(self) -> str:
+        return self.b2_access_key_id.strip() or self.r2_access_key_id.strip()
+
+    @property
+    def resolved_s3_secret_access_key(self) -> str:
+        return self.b2_secret_access_key.strip() or self.r2_secret_access_key.strip()
+
+    @property
+    def resolved_s3_bucket_name(self) -> str:
+        return self.b2_bucket_name.strip() or self.r2_bucket_name.strip()
+
+    @property
+    def resolved_s3_endpoint_url(self) -> str:
+        return self.b2_endpoint_url.strip().rstrip("/") or self.resolved_r2_endpoint_url
+
+    @property
+    def resolved_s3_region(self) -> str:
+        return self.b2_region.strip() or self.r2_region.strip() or "auto"
+
     def validate_storage_settings(self) -> None:
-        """Validate storage provider settings without requiring R2 credentials in local mode."""
+        """Validate storage provider settings without requiring R2/B2 credentials in local mode."""
         provider = (self.storage_provider or "local").strip().lower()
         if provider == "local":
             return
-        if provider != "r2":
+        if provider not in ("r2", "b2"):
             raise ValueError(
-                f"Unsupported STORAGE_PROVIDER '{self.storage_provider}'. Expected 'local' or 'r2'."
+                f"Unsupported STORAGE_PROVIDER '{self.storage_provider}'. Expected 'local', 'r2', or 'b2'."
             )
 
+        prefix = "B2" if provider == "b2" else "R2"
         missing: list[str] = []
-        if not self.r2_access_key_id.strip():
-            missing.append("R2_ACCESS_KEY_ID")
-        if not self.r2_secret_access_key.strip():
-            missing.append("R2_SECRET_ACCESS_KEY")
-        if not self.r2_bucket_name.strip():
-            missing.append("R2_BUCKET_NAME")
-        if not self.resolved_r2_endpoint_url:
-            missing.append("R2_ENDPOINT_URL (or R2_ACCOUNT_ID)")
+        if not self.resolved_s3_access_key_id:
+            missing.append(f"{prefix}_ACCESS_KEY_ID")
+        if not self.resolved_s3_secret_access_key:
+            missing.append(f"{prefix}_SECRET_ACCESS_KEY")
+        if not self.resolved_s3_bucket_name:
+            missing.append(f"{prefix}_BUCKET_NAME")
+        if not self.resolved_s3_endpoint_url:
+            missing.append(
+                "B2_ENDPOINT_URL" if provider == "b2" else "R2_ENDPOINT_URL (or R2_ACCOUNT_ID)"
+            )
 
         if missing:
             raise ValueError(
-                "Cloudflare R2 storage selected (STORAGE_PROVIDER=r2), but required settings are missing: "
+                f"Object storage selected (STORAGE_PROVIDER={provider}), but required settings are missing: "
                 + ", ".join(missing)
             )
 

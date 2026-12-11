@@ -258,17 +258,18 @@ class R2StorageBackend(StorageBackend):
         except ValueError as exc:
             raise StorageError(str(exc)) from exc
 
-        endpoint_url = cfg.resolved_r2_endpoint_url
-        if not endpoint_url or not cfg.r2_bucket_name.strip():
-            raise StorageError("R2 endpoint URL and bucket name are required for R2StorageBackend")
+        endpoint_url = cfg.resolved_s3_endpoint_url
+        bucket = cfg.resolved_s3_bucket_name
+        if not endpoint_url or not bucket:
+            raise StorageError("S3 endpoint URL and bucket name are required for R2/B2 storage")
 
-        self.bucket_name = cfg.r2_bucket_name.strip()
+        self.bucket_name = bucket
         self._client = boto3.client(
             "s3",
             endpoint_url=endpoint_url,
-            aws_access_key_id=cfg.r2_access_key_id.strip(),
-            aws_secret_access_key=cfg.r2_secret_access_key.strip(),
-            region_name="auto",
+            aws_access_key_id=cfg.resolved_s3_access_key_id,
+            aws_secret_access_key=cfg.resolved_s3_secret_access_key,
+            region_name=cfg.resolved_s3_region,
             config=BotoConfig(signature_version="s3v4") if BotoConfig is not None else None,
         )
 
@@ -379,7 +380,7 @@ def get_storage_backend(settings_obj: Optional[Settings] = None) -> StorageBacke
     provider = (cfg.storage_provider or "local").strip().lower()
     if provider == "local":
         return LocalStorageBackend(storage_root=cfg.storage_root)
-    if provider == "r2":
+    if provider in ("r2", "b2"):
         return R2StorageBackend(settings_obj=cfg)
     raise StorageError(f"Unsupported STORAGE_PROVIDER: {cfg.storage_provider}")
 

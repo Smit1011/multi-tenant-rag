@@ -202,6 +202,7 @@ class TestDocumentServiceAndAPIWithMockedR2:
         mock_db = AsyncMock(spec=AsyncSession)
         service = DocumentService(mock_db)
         service.validate_folder = AsyncMock(return_value=None)
+        service.check_duplicate_filename = AsyncMock(return_value=None)
         service.check_duplicate = AsyncMock(return_value=None)
 
         created_docs = []
