@@ -33,6 +33,8 @@ from app.schemas.auth import (
     MeResponse,
     PasswordResetConfirmRequest,
     PasswordResetRequest,
+    SessionCookieRequest,
+    SessionTicketRequest,
     SwitchTenantRequest,
     TenantMembershipResponse,
     TokenResponse,
@@ -771,3 +773,95 @@ async def list_sessions(
         }
         for t in tokens
     ]
+
+
+SESSION_COOKIE_NAME = "rag_refresh_token"
+
+
+@router.post("/session-ticket", status_code=status.HTTP_200_OK)
+async def create_session_ticket(
+    body: "SessionTicketRequest",
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    """Issue a short-lived signed ticket so the browser can set an HttpOnly refresh cookie."""
+    import jwt
+    from app.db.session import set_tenant_context
+
+    if current_user.get("tenant_id"):
+        await set_tenant_context(db, UUID(current_user["tenant_id"]))
+
+    refresh_repo = RefreshTokenRepository(db)
+    token_record = await refresh_repo.get_by_hash(hash_token(body.refresh_token))
+    if (
+        not token_record
+        or str(token_record.user_id) != str(current_user["sub"])
+        or token_record.revoked_at is not None
+        or token_record.expires_at < datetime.now(timezone.utc)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid refresh token",
+        )
+
+    now = datetime.now(timezone.utc)
+    payload = {
+        "type": "session_cookie_ticket",
+        "sub": str(current_user["sub"]),
+        "rt": body.refresh_token,
+        "iat": now,
+        "exp": now + timedelta(seconds=60),
+    }
+    ticket = jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+    return {"ticket": ticket}
+
+
+@router.post("/session-cookie", status_code=status.HTTP_200_OK)
+async def set_session_cookie(
+    body: "SessionCookieRequest",
+    response: Response,
+) -> dict[str, str]:
+    """Exchange a short-lived signed ticket for an HttpOnly refresh-token cookie."""
+    import jwt
+
+    try:
+        payload = jwt.decode(
+            body.ticket,
+            settings.jwt_secret_key,
+            algorithms=[settings.jwt_algorithm],
+        )
+    except jwt.PyJWTError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired session ticket",
+        ) from exc
+
+    if payload.get("type") != "session_cookie_ticket" or not payload.get("rt"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid session ticket",
+        )
+
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=str(payload["rt"]),
+        httponly=True,
+        samesite="lax",
+        secure=settings.is_production,
+        max_age=settings.refresh_token_expire_days * 86400,
+        path="/",
+    )
+    return {"status": "ok"}
+
+
+@router.delete("/session-cookie", status_code=status.HTTP_200_OK)
+async def clear_session_cookie(response: Response) -> dict[str, str]:
+    """Clear the HttpOnly refresh-token cookie on logout."""
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=settings.is_production,
+    )
+    return {"status": "cleared"}

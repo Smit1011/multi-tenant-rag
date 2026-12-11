@@ -13,6 +13,10 @@ REFRESH_LOCK_KEY = "refresh_lock"
 ME_KEY = "me"
 PAGE_KEY = "current_page"
 INVITE_TOKEN_KEY = "pending_invite_token"
+COOKIE_NAME = "rag_refresh_token"
+PENDING_COOKIE_SYNC_KEY = "pending_cookie_sync"
+PENDING_COOKIE_CLEAR_KEY = "pending_cookie_clear"
+COOKIE_RESTORE_ATTEMPTED_KEY = "cookie_restore_attempted"
 
 TENANT_SCOPED_KEYS = (
     ME_KEY,
@@ -85,6 +89,9 @@ def set_auth_tokens(session: MutableMapping[str, Any], token_data: dict[str, Any
         "tenant_id": str(tenant_id) if tenant_id else None,
         "user_id": str(claims.get("sub")) if claims.get("sub") else None,
     }
+    session[PENDING_COOKIE_SYNC_KEY] = True
+    session.pop(PENDING_COOKIE_CLEAR_KEY, None)
+    session[COOKIE_RESTORE_ATTEMPTED_KEY] = True
 
 
 def clear_tenant_scoped_state(session: MutableMapping[str, Any]) -> None:
@@ -99,6 +106,8 @@ def clear_auth_session(session: MutableMapping[str, Any]) -> None:
     session.pop(AUTH_KEY, None)
     clear_tenant_scoped_state(session)
     session[PAGE_KEY] = "Dashboard"
+    session[PENDING_COOKIE_CLEAR_KEY] = True
+    session.pop(PENDING_COOKIE_SYNC_KEY, None)
 
 
 def get_role_flags(session: MutableMapping[str, Any]) -> RoleFlags:

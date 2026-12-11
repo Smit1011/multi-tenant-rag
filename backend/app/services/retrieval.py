@@ -5,7 +5,8 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable, Optional, Sequence
 from uuid import UUID
 
-from sqlalchemy import and_, func, not_, or_, select
+from pgvector.sqlalchemy import HALFVEC
+from sqlalchemy import and_, cast, func, not_, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.chunk import Chunk
@@ -95,11 +96,20 @@ class RetrievalService:
 
         conditions = await self._build_acl_conditions(identity)
 
+        bind = self.db.get_bind() if hasattr(self.db, "get_bind") else None
+        dialect_name = getattr(getattr(bind, "dialect", None), "name", None)
+        if dialect_name == "postgresql":
+            await self.db.execute(text("SET LOCAL hnsw.ef_search = 100"))
+            await self.db.execute(text("SET LOCAL hnsw.iterative_scan = 'relaxed_order'"))
+
+        halfvec_col = cast(Chunk.embedding, HALFVEC(2560))
+        halfvec_query = cast(query_embedding, HALFVEC(2560))
+
         vec_stmt = (
             select(Chunk, Document)
             .join(Document, Document.id == Chunk.document_id)
             .where(and_(*conditions))
-            .order_by(Chunk.embedding.cosine_distance(query_embedding))
+            .order_by(halfvec_col.cosine_distance(halfvec_query))
             .limit(candidate_limit)
         )
         vec_rows = list((await self.db.execute(vec_stmt)).all())

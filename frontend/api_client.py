@@ -210,6 +210,37 @@ class ApiClient:
         finally:
             clear_auth_session(self.session)
 
+    def create_session_ticket(self) -> str | None:
+        auth = self.session.get(AUTH_KEY) or {}
+        refresh_token = auth.get("refresh_token")
+        if not refresh_token or not auth.get("access_token"):
+            return None
+        resp = self._request(
+            "POST",
+            "/auth/session-ticket",
+            json={"refresh_token": str(refresh_token)},
+        )
+        return str(resp.json()["ticket"])
+
+    def restore_session_from_refresh_token(self, refresh_token: str) -> bool:
+        if not refresh_token or not refresh_token.strip():
+            return False
+        self.session[AUTH_KEY] = {
+            "access_token": "",
+            "refresh_token": refresh_token.strip(),
+            "expires_at": 0,
+            "roles": (),
+            "tenant_id": None,
+            "user_id": None,
+        }
+        try:
+            self._refresh_tokens_locked(force=True)
+            self.get_me()
+            return True
+        except ApiError:
+            clear_auth_session(self.session)
+            return False
+
     def switch_tenant(self, tenant_slug: str) -> dict[str, Any]:
         auth = self.session.get(AUTH_KEY) or {}
         resp = self._request(

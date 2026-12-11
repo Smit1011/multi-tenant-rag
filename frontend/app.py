@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 # Ensure repo root is importable when launched via `streamlit run frontend/app.py`
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -14,8 +17,12 @@ from frontend.api_client import ApiClient, ApiError  # noqa: E402
 from frontend.components.sidebar import render_sidebar  # noqa: E402
 from frontend.config import config  # noqa: E402
 from frontend.state import (  # noqa: E402
+    COOKIE_NAME,
+    COOKIE_RESTORE_ATTEMPTED_KEY,
     INVITE_TOKEN_KEY,
     ME_KEY,
+    PENDING_COOKIE_CLEAR_KEY,
+    PENDING_COOKIE_SYNC_KEY,
     clear_auth_session,
     get_role_flags,
     init_session,
@@ -29,6 +36,59 @@ from frontend.views.chat_view import render_chat_view  # noqa: E402
 from frontend.views.dashboard_view import render_dashboard_view  # noqa: E402
 from frontend.views.documents_view import render_documents_view  # noqa: E402
 from frontend.views.platform_view import render_platform_view  # noqa: E402
+
+
+def _sync_httponly_cookie(client: ApiClient) -> None:
+    """Ask the browser to set/clear the FastAPI HttpOnly refresh cookie when session changes."""
+    api_port = urlparse(config.api_base_url).port or 8000
+    sync_needed = bool(st.session_state.pop(PENDING_COOKIE_SYNC_KEY, False))
+    clear_needed = bool(st.session_state.pop(PENDING_COOKIE_CLEAR_KEY, False))
+
+    if sync_needed:
+        try:
+            ticket = client.create_session_ticket()
+        except ApiError:
+            ticket = None
+        if not ticket:
+            return
+        payload_js = json.dumps({"ticket": ticket})
+        action_js = (
+            f"fetch(apiBase + '/auth/session-cookie', {{method: 'POST', credentials: 'include', "
+            f"headers: {{'Content-Type': 'application/json'}}, body: {json.dumps(payload_js)}}});"
+        )
+    elif clear_needed:
+        action_js = (
+            "fetch(apiBase + '/auth/session-cookie', "
+            "{method: 'DELETE', credentials: 'include'});"
+        )
+    else:
+        return
+
+    components.html(
+        f"""<script>
+        (function() {{
+            let proto = window.location.protocol;
+            let host = window.location.hostname;
+            if (!host) {{
+                try {{
+                    proto = window.parent.location.protocol;
+                    host = window.parent.location.hostname;
+                }} catch (e) {{}}
+            }}
+            if (!host && document.referrer) {{
+                try {{
+                    const u = new URL(document.referrer);
+                    proto = u.protocol;
+                    host = u.hostname;
+                }} catch (e) {{}}
+            }}
+            if (!host) return;
+            const apiBase = proto + '//' + host + ':{api_port}';
+            {action_js}
+        }})();
+        </script>""",
+        height=0,
+    )
 
 
 def main() -> None:
@@ -49,7 +109,17 @@ def main() -> None:
     client = ApiClient(st.session_state)
     flags = get_role_flags(st.session_state)
 
+    if not flags.is_authenticated and not st.session_state.get(COOKIE_RESTORE_ATTEMPTED_KEY):
+        st.session_state[COOKIE_RESTORE_ATTEMPTED_KEY] = True
+        try:
+            cookie_rt = st.context.cookies.get(COOKIE_NAME)
+        except Exception:
+            cookie_rt = None
+        if cookie_rt and client.restore_session_from_refresh_token(str(cookie_rt)):
+            flags = get_role_flags(st.session_state)
+
     if not flags.is_authenticated:
+        _sync_httponly_cookie(client)
         render_unauthenticated_view(client)
         return
 
@@ -101,6 +171,8 @@ def main() -> None:
             st.error(f"Access denied by server: {exc.detail}")
         else:
             st.error(f"API error ({exc.status_code}): {exc.detail}")
+
+    _sync_httponly_cookie(client)
 
 
 if __name__ == "__main__":
