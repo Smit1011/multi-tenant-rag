@@ -368,7 +368,7 @@ class ApiClient:
         self._request("DELETE", f"/documents/{document_id}")
 
     def reprocess_document(self, document_id: str | UUID) -> dict[str, Any]:
-        return self._request("POST", f"/documents/{document_id}/reprocess").json()
+        return self._request("POST", f"/documents/{document_id}/reprocess", json={}).json()
 
     def upload_dataset_zip(
         self,

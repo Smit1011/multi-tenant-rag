@@ -630,7 +630,7 @@ async def delete_document(
 @router.post("/{document_id}/reprocess", status_code=status.HTTP_202_ACCEPTED)
 async def reprocess_document(
     document_id: UUID,
-    request: DocumentReprocessRequest,
+    request: Optional[DocumentReprocessRequest] = None,
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
