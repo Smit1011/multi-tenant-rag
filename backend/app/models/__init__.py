@@ -9,6 +9,7 @@ from app.models.document import Document, DocumentACL
 from app.models.chunk import Chunk, EmbeddingMeta
 from app.models.job import IngestionJob
 from app.models.audit import AuditLog
+from app.models.conversation import Conversation, ConversationMessage
 
 __all__ = [
     "Tenant",
@@ -26,4 +27,6 @@ __all__ = [
     "EmbeddingMeta",
     "IngestionJob",
     "AuditLog",
+    "Conversation",
+    "ConversationMessage",
 ]
