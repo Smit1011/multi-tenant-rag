@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import html
+
 import streamlit as st
 
 from frontend.api_client import ApiClient, ApiError
+from frontend.config import config
 from frontend.state import ME_KEY, PAGE_KEY, RoleFlags
+from frontend.styles import clearance_badge_html, render_sidebar_brand
 
 
 def render_sidebar(client: ApiClient, flags: RoleFlags) -> str:
@@ -11,17 +15,31 @@ def render_sidebar(client: ApiClient, flags: RoleFlags) -> str:
     me = st.session_state.get(ME_KEY) or {}
 
     with st.sidebar:
-        st.title("Multi-Tenant RAG")
-        st.caption(f"Signed in as **{me.get('email', 'Unknown')}**")
-        st.caption(f"Role: `{flags.role_label}`")
+        render_sidebar_brand(config.app_name, flags.role_label)
+        user_email = html.escape(str(me.get("email", "Unknown")))
+        st.markdown(f'<p class="rag-user-line">{user_email}</p>', unsafe_allow_html=True)
 
         if not flags.is_superadmin:
-            tenant_name = me.get("tenant_name") or "—"
-            tenant_slug = me.get("tenant_slug") or ""
+            tenant_name = html.escape(str(me.get("tenant_name") or "—"))
+            tenant_slug = html.escape(str(me.get("tenant_slug") or ""))
             clearance = me.get("clearance")
-            st.info(
-                f"**Tenant:** {tenant_name} (`{tenant_slug}`)\n\n"
-                f"**Clearance:** Level {clearance if clearance is not None else '—'}"
+            slug_html = f" <code>{tenant_slug}</code>" if tenant_slug else ""
+            st.markdown(
+                f'<div class="rag-sidebar-card">'
+                f'<div class="rag-sidebar-row">'
+                f'<span>Workspace</span>'
+                f'<span class="rag-sidebar-value">{tenant_name}</span>'
+                f"</div>"
+                f'<div class="rag-sidebar-row">'
+                f"<span>Slug</span>"
+                f"<span>{slug_html or '—'}</span>"
+                f"</div>"
+                f'<div class="rag-sidebar-row">'
+                f"<span>Clearance</span>"
+                f"<span>{clearance_badge_html(clearance)}</span>"
+                f"</div>"
+                f"</div>",
+                unsafe_allow_html=True,
             )
 
             memberships = me.get("memberships") or []

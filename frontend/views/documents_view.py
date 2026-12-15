@@ -8,6 +8,7 @@ from frontend.api_client import ApiClient, ApiError
 from frontend.bulk_import import parse_acl_map
 from frontend.config import config
 from frontend.state import RoleFlags
+from frontend.styles import clearance_badge_html, render_page_header, status_badge_html
 
 
 def render_documents_view(client: ApiClient, flags: RoleFlags) -> None:
@@ -16,7 +17,10 @@ def render_documents_view(client: ApiClient, flags: RoleFlags) -> None:
         st.warning("Superadmin cannot access tenant documents directly.")
         return
 
-    st.header("Documents")
+    render_page_header(
+        "Documents",
+        "Upload, organize, inspect ingestion status, and manage document permissions.",
+    )
 
     try:
         folders_resp = client.list_folders(limit=100)
@@ -110,6 +114,13 @@ def render_documents_view(client: ApiClient, flags: RoleFlags) -> None:
             f"Status: **{doc['status']}** | Sensitivity: **L{doc['sensitivity']}**"
         )
         with st.expander(label, expanded=False):
+            st.markdown(
+                f'<div class="rag-meta-strip">'
+                f"{status_badge_html(doc.get('status'))}"
+                f"{clearance_badge_html(doc.get('sensitivity', 0))}"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
             c1, c2, c3 = st.columns(3)
             c1.write(f"**MIME:** `{doc['mime_type']}`")
             c2.write(f"**Size:** {doc['size_bytes']} bytes")
@@ -326,6 +337,7 @@ def _render_upload_section(
             )
         else:
             acl_note = f", allowed departments: {acl_ok}" if acl_ok else ""
+            st.toast(f"Uploaded {created['filename']}{acl_note}.")
             st.success(
                 f"Uploaded `{created['filename']}` (status: `{created['status']}`{acl_note})."
             )

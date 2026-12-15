@@ -4,6 +4,7 @@ import streamlit as st
 
 from frontend.api_client import ApiClient, ApiError
 from frontend.state import ME_KEY, RoleFlags
+from frontend.styles import render_page_header
 
 
 def render_admin_view(client: ApiClient, flags: RoleFlags) -> None:
@@ -12,7 +13,10 @@ def render_admin_view(client: ApiClient, flags: RoleFlags) -> None:
         st.error("Only tenant owners and admins can access Administration.")
         return
 
-    st.header("Tenant Administration")
+    render_page_header(
+        "Tenant Administration",
+        "Manage workspace members, departments, invitations, and audit integrity.",
+    )
     section = st.radio(
         "Section",
         options=["Members", "Departments", "Invites", "Audit & Integrity"],
@@ -96,6 +100,7 @@ def _render_members_tab(client: ApiClient) -> None:
     if submitted:
         try:
             client.update_member(selected_uid, role=role, clearance=int(clearance), status=status)
+            st.toast("Member updated.")
             st.success("Member updated.")
             st.rerun()
         except ApiError as exc:
@@ -302,6 +307,8 @@ def _render_audit_tab(client: ApiClient) -> None:
     if v1.button("Verify Hash Chain", type="primary", key="verify_audit_btn"):
         try:
             st.session_state["last_audit_verify"] = client.verify_audit_chain()
+            if st.session_state["last_audit_verify"].get("valid"):
+                st.toast("Audit hash chain verified.")
         except ApiError as exc:
             st.error(f"Audit verification failed ({exc.status_code}): {exc.detail}")
 

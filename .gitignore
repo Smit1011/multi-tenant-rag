@@ -4,6 +4,17 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+build/
+dist/
+
+# Coverage & logs
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+*.log
+logs/
 
 # Virtual environment
 .venv/
@@ -12,11 +23,27 @@ __pycache__/
 .env
 .env.*
 !.env.example
+.streamlit/secrets.toml
 
-# Local database and storage
+# Local database, backups, and storage
 *.db
-backend/storage/*
-!backend/storage/.gitkeep
+*.dump
+*.bak
+storage/*
+
+# RAG & vector index artifacts
+rag/ingestion/output/
+rag/tests/output/
+*.faiss
+*.index
+*.pkl
+*.npy
+*.npz
+
+# Large archives & temp files
+*.zip
+*.tmp
+*.swp
 
 # IDE
 .vscode/
@@ -25,6 +52,3 @@ backend/storage/*
 # OS
 .DS_Store
 Thumbs.db
-storage/*
-rag/ingestion/output/
-rag/tests/output/

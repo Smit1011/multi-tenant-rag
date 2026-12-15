@@ -27,6 +27,7 @@ from frontend.state import (  # noqa: E402
     get_role_flags,
     init_session,
 )
+from frontend.styles import inject_styles  # noqa: E402
 from frontend.views.admin_view import render_admin_view  # noqa: E402
 from frontend.views.auth_view import (  # noqa: E402
     render_account_view,
@@ -97,6 +98,7 @@ def main() -> None:
         page_icon="🛡️",
         layout="wide",
     )
+    inject_styles()
     init_session(st.session_state)
 
     # Capture ?invite_token=... into server-side session state and clear from URL immediately.

@@ -4,6 +4,7 @@ import streamlit as st
 
 from frontend.api_client import ApiClient, ApiError
 from frontend.state import RoleFlags
+from frontend.styles import render_page_header
 
 
 def render_platform_view(client: ApiClient, flags: RoleFlags) -> None:
@@ -12,7 +13,10 @@ def render_platform_view(client: ApiClient, flags: RoleFlags) -> None:
         st.error("Platform administration requires superadmin access.")
         return
 
-    st.header("Platform Administration (Superadmin)")
+    render_page_header(
+        "Platform Administration",
+        "Global overview of tenants, users, documents, and tenant-admin invitations.",
+    )
 
     try:
         stats = client.get_platform_stats()
@@ -53,18 +57,21 @@ def render_platform_view(client: ApiClient, flags: RoleFlags) -> None:
             if b1.button("Activate", key="plat_act"):
                 try:
                     client.update_platform_tenant(tid, "active")
+                    st.toast("Tenant activated.")
                     st.rerun()
                 except ApiError as exc:
                     st.error(f"Update failed: {exc.detail}")
             if b2.button("Suspend", key="plat_susp"):
                 try:
                     client.update_platform_tenant(tid, "suspended")
+                    st.toast("Tenant suspended.")
                     st.rerun()
                 except ApiError as exc:
                     st.error(f"Update failed: {exc.detail}")
             if b3.button("Soft Delete", key="plat_del"):
                 try:
                     client.delete_platform_tenant(tid, force=False)
+                    st.toast("Tenant soft-deleted.")
                     st.rerun()
                 except ApiError as exc:
                     st.error(f"Delete failed: {exc.detail}")

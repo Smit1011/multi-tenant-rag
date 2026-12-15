@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import html
 from collections import Counter
 
 import streamlit as st
 
 from frontend.api_client import ApiClient, ApiError
 from frontend.state import ME_KEY, RoleFlags
+from frontend.styles import clearance_badge_html, render_page_header
 from frontend.views.platform_view import render_platform_view
 
 
@@ -15,8 +17,11 @@ def render_dashboard_view(client: ApiClient, flags: RoleFlags) -> None:
         render_platform_view(client, flags)
         return
 
-    st.header("Dashboard")
     me = st.session_state.get(ME_KEY) or {}
+    render_page_header(
+        "Dashboard",
+        "Overview of your workspace clearance, departments, and document readiness.",
+    )
 
     try:
         tenant = client.get_current_tenant()
@@ -24,11 +29,20 @@ def render_dashboard_view(client: ApiClient, flags: RoleFlags) -> None:
         st.error(f"Could not load tenant details ({exc.status_code}): {exc.detail}")
         return
 
+    clearance_val = me.get("clearance")
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Tenant", tenant.get("name", "—"))
-    col2.metric("Role", flags.role_label)
-    col3.metric("Clearance", f"Level {me.get('clearance', '—')}")
+    col2.metric("Role", flags.role_label.capitalize())
+    col3.metric("Clearance", f"L{clearance_val}" if clearance_val is not None else "—")
     col4.metric("Departments", len(me.get("groups") or []))
+
+    meta_parts = [clearance_badge_html(clearance_val)]
+    for grp in me.get("groups") or []:
+        meta_parts.append(f'<span class="rag-dept-chip">{html.escape(str(grp))}</span>')
+    st.markdown(
+        f'<div class="rag-meta-strip">{"".join(meta_parts)}</div>',
+        unsafe_allow_html=True,
+    )
 
     st.divider()
     st.subheader("Document Summary")

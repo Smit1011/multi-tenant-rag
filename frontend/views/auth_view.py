@@ -3,24 +3,31 @@ from __future__ import annotations
 import streamlit as st
 
 from frontend.api_client import ApiClient, ApiError
+from frontend.config import config
 from frontend.state import INVITE_TOKEN_KEY
+from frontend.styles import render_auth_header, render_page_header
 
 
 def render_unauthenticated_view(client: ApiClient) -> None:
-    """Render Login, Invite Acceptance, and Password Reset views."""
+    """Render Login and Password Reset views."""
     pending_invite = st.session_state.get(INVITE_TOKEN_KEY)
     if pending_invite:
         _render_invite_registration_page(client, str(pending_invite))
         return
 
-    st.title("Multi-Tenant RAG — Sign In")
-    tabs = st.tabs(["Login", "Reset Password"])
+    _, center, _ = st.columns([1, 1.8, 1])
+    with center:
+        render_auth_header(
+            config.app_name,
+            "Sign in to access your authorized workspace documents.",
+        )
+        tabs = st.tabs(["Login", "Reset Password"])
 
-    with tabs[0]:
-        _render_login_form(client)
+        with tabs[0]:
+            _render_login_form(client)
 
-    with tabs[1]:
-        _render_password_reset_forms(client)
+        with tabs[1]:
+            _render_password_reset_forms(client)
 
 
 def _render_invite_registration_page(client: ApiClient, token: str) -> None:
@@ -138,7 +145,10 @@ def _render_password_reset_forms(client: ApiClient) -> None:
 
 def render_account_view(client: ApiClient) -> None:
     """Render authenticated password change and active session list."""
-    st.header("Account & Security")
+    render_page_header(
+        "Account & Security",
+        "Update your password and review active refresh-token sessions.",
+    )
 
     col1, col2 = st.columns(2)
     with col1:
