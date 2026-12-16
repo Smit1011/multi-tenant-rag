@@ -6,7 +6,21 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.v1 import auth, invites, platform, documents, tenants, groups, group_members, folders, document_acl, query, audit, platform_stats
+from app.api.v1 import (
+    audit,
+    auth,
+    conversations,
+    document_acl,
+    documents,
+    folders,
+    group_members,
+    groups,
+    invites,
+    platform,
+    platform_stats,
+    query,
+    tenants,
+)
 from app.core.config import get_settings
 from app.core.logging import configure_logging, get_logger
 from app.core.rate_limit import setup_rate_limiting
@@ -61,6 +75,7 @@ def create_app() -> FastAPI:
     app.include_router(folders.router)
     app.include_router(document_acl.router)
     app.include_router(query.router)
+    app.include_router(conversations.router)
     app.include_router(audit.router)
     app.include_router(platform_stats.router)
 

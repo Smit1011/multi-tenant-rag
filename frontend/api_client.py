@@ -489,6 +489,19 @@ class ApiClient:
             timeout=config.query_timeout_seconds,
         ).json()
 
+    def list_conversations(self, skip: int = 0, limit: int = 30) -> dict[str, Any]:
+        return self._request(
+            "GET",
+            "/conversations",
+            params={"skip": skip, "limit": limit},
+        ).json()
+
+    def get_conversation_messages(self, conversation_id: str | UUID) -> dict[str, Any]:
+        return self._request("GET", f"/conversations/{conversation_id}/messages").json()
+
+    def delete_conversation(self, conversation_id: str | UUID) -> None:
+        self._request("DELETE", f"/conversations/{conversation_id}")
+
     # ── Tenant Admin (Members, Groups, Invites, Audit) ──────────────────
 
     def get_current_tenant(self) -> dict[str, Any]:

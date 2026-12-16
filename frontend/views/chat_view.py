@@ -26,6 +26,8 @@ def render_chat_view(client: ApiClient, flags: RoleFlags) -> None:
             st.session_state.pop("conversation_id", None)
             st.rerun()
 
+    _render_history_panel(client)
+
     for msg in st.session_state.get("chat_messages", []):
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
@@ -84,3 +86,64 @@ def render_chat_view(client: ApiClient, flags: RoleFlags) -> None:
                 "request_id": request_id,
             }
         )
+
+
+def _format_conversation_label(conv: dict) -> str:
+    title = (conv.get("title") or "New Conversation").strip()
+    if len(title) > 64:
+        title = title[:61] + "..."
+    updated = str(conv.get("updated_at") or "")[:10]
+    return f"{title} ({updated})" if updated else title
+
+
+def _render_history_panel(client: ApiClient) -> None:
+    try:
+        resp = client.list_conversations(limit=30)
+        conversations = resp.get("conversations", [])
+    except ApiError:
+        return
+
+    if not conversations:
+        return
+
+    labels = {c["id"]: _format_conversation_label(c) for c in conversations}
+    active_cid = st.session_state.get("conversation_id")
+    if active_cid and active_cid in labels:
+        st.caption(f"Active thread: {labels[active_cid]}")
+
+    with st.expander(f"Conversation History ({len(conversations)})", expanded=False):
+        options = [c["id"] for c in conversations]
+        default_idx = options.index(active_cid) if active_cid in options else 0
+        c1, c2, c3 = st.columns([4, 1, 1])
+        selected_cid = c1.selectbox(
+            "Saved Conversations",
+            options=options,
+            index=default_idx,
+            format_func=lambda cid: labels.get(cid, cid),
+            label_visibility="collapsed",
+            key="chat_history_select",
+        )
+        if c2.button("Open", type="primary", width="stretch", key="chat_history_open_btn"):
+            try:
+                data = client.get_conversation_messages(selected_cid)
+                loaded: list[dict] = []
+                for turn in data.get("messages", []):
+                    loaded.append({"role": "user", "content": turn.get("question", "")})
+                    loaded.append({"role": "assistant", "content": turn.get("answer", "")})
+                st.session_state["chat_messages"] = loaded
+                st.session_state["conversation_id"] = selected_cid
+                st.toast("Conversation loaded.")
+                st.rerun()
+            except ApiError as exc:
+                st.error(f"Could not load conversation ({exc.status_code}): {exc.detail}")
+
+        if c3.button("Delete", width="stretch", key="chat_history_del_btn"):
+            try:
+                client.delete_conversation(selected_cid)
+                if st.session_state.get("conversation_id") == selected_cid:
+                    st.session_state["chat_messages"] = []
+                    st.session_state.pop("conversation_id", None)
+                st.toast("Conversation deleted.")
+                st.rerun()
+            except ApiError as exc:
+                st.error(f"Could not delete conversation ({exc.status_code}): {exc.detail}")
